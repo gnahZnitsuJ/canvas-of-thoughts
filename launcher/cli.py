@@ -1,4 +1,4 @@
-"""Standard-library application launcher and model command dispatcher."""
+"""Check prerequisites with the standard library before loading the model CLI."""
 
 from __future__ import annotations
 
@@ -55,28 +55,10 @@ def run_model_cli(argv=None, prog=None):
     if str(MODEL_DIR) not in sys.path:
         sys.path.insert(0, str(MODEL_DIR))
 
-    from app.args import BENCHMARK_MODE_MAP, parse_args
+    from app.args import parse_args
     from app.workflow import run_application
-    from utils.benchmark_compile import benchmark as run_compile_benchmark
 
-    args = parse_args(argv, prog=prog)
-    if args.benchmark:
-        run_compile_benchmark(
-            BENCHMARK_MODE_MAP[args.benchmark],
-            platform_index=args.opencl_platform_index,
-            device_index=args.opencl_device_index,
-            probe_mode=args.probe_mode,
-            compile_profile_name=args.compile_profile,
-            learned_init_mode=args.learned_init_mode,
-            learned_init_seed=args.learned_init_seed,
-            architecture_name=args.architecture,
-            repeats=args.benchmark_repeats,
-            include_first_run_warmup=args.include_first_run_warmup,
-            decoder_cache_mode=args.decoder_cache_mode,
-        )
-        return 0
-
-    run_application(args)
+    run_application(parse_args(argv, prog=prog))
     return 0
 
 

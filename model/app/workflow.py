@@ -18,7 +18,7 @@ from nltk.corpus import reuters
 
 import components.net_comp as nc
 from architecture.variants import DEFAULT_ARCHITECTURE_NAME
-from app.args import resolve_workflow
+from app.args import BENCHMARK_MODE_MAP, resolve_workflow
 from app.shell import (
     launch_interactive_prompt,
     launch_runtime_shell,
@@ -236,7 +236,12 @@ def build_model_vocab(seed_vocab_model, vocab, timings):
         pointer_gen=None,
         max_similarity=model_defaults.VOCAB_MAX_SIMILARITY,
     )
-    pos_vec = make_unitary(dim=model_defaults.VOCAB_DIMENSIONS)
+    # POS participates in context binding and the exact checkpoint fingerprint.
+    # A private stream keeps unrelated NumPy draws from changing either one.
+    pos_vec = make_unitary(
+        dim=model_defaults.VOCAB_DIMENSIONS,
+        rng=np.random.RandomState(model_defaults.MODEL_SEED),
+    )
     model_vocab.add("POS", pos_vec)
 
     for key, pointer in seed_vocab_vectors.items():
@@ -876,15 +881,56 @@ def maybe_save_run_telemetry(telemetry_enabled, context):
     save_run_telemetry(context)
 
 
+def _build_options(args):
+    """Keep benchmark, build-only and runtime construction on the same settings."""
+    return {
+        "probe_mode": args.probe_mode,
+        "compile_profile_name": args.compile_profile,
+        "learned_init_mode": args.learned_init_mode,
+        "learned_init_seed": args.learned_init_seed,
+        "architecture_name": args.architecture,
+    }
+
+
+def _run_compile_benchmark(args):
+    """Preview or execute one benchmark without loading corpus or training state."""
+    if args.dry_run:
+        print("Dry run summary:")
+        print(f"benchmark:               {args.benchmark}")
+        print(f"architecture:            {args.architecture}")
+        print(f"compile profile:         {args.compile_profile}")
+        print(f"decoder cache mode:      {args.decoder_cache_mode}")
+        print(f"telemetry enabled:       {not args.no_telemetry}")
+        if args.benchmark == "compile-repeat-current":
+            print(f"repeats:                 {args.benchmark_repeats}")
+            print(f"warmup:                  {args.include_first_run_warmup}")
+        return
+
+    from utils.benchmark_compile import benchmark
+
+    benchmark(
+        BENCHMARK_MODE_MAP[args.benchmark],
+        platform_index=args.opencl_platform_index,
+        device_index=args.opencl_device_index,
+        **_build_options(args),
+        repeats=args.benchmark_repeats,
+        include_first_run_warmup=args.include_first_run_warmup,
+        decoder_cache_mode=args.decoder_cache_mode,
+        telemetry_enabled=not args.no_telemetry,
+    )
+
+
 def run_application(args):
-    """Execute a resolved non-benchmark CLI workflow."""
-    workflow_plan = resolve_workflow(args)
-    timings = {}
+    """Dispatch both CLI entrypoints before any data, cache or device work."""
+    if getattr(args, "benchmark", None):
+        return _run_compile_benchmark(args)
 
     if getattr(args, "inspect_decoder_cache", False):
         print("\n" + format_decoder_cache_summary(inspect_decoder_cache()))
         return
 
+    workflow_plan = resolve_workflow(args)
+    timings = {}
     runtime_profile = load_requested_runtime_profile(args.use_runtime_profile)
     training_config = resolve_training_configuration(args, runtime_profile)
 
@@ -940,11 +986,7 @@ def run_application(args):
         model_result, compile_profile_config = build_model_result(
             model_vocab,
             timings,
-            probe_mode=args.probe_mode,
-            compile_profile_name=args.compile_profile,
-            learned_init_mode=args.learned_init_mode,
-            learned_init_seed=args.learned_init_seed,
-            architecture_name=args.architecture,
+            **_build_options(args),
         )
         build_only_fingerprint = {
             "compile_profile": {
@@ -984,7 +1026,7 @@ def run_application(args):
         else:
             print("\nTelemetry recording disabled for this build-only run.")
 
-        if checkpoint_metadata is not None and args.compare_current_architecture:
+        if comparison is not None:
             print_architecture_comparison(comparison)
 
         print("\nRun timings:\n")
@@ -1001,11 +1043,7 @@ def run_application(args):
         step_time=training_config["step_time"],
         first_run_warmup=args.first_run_warmup,
         profile_compile=args.profile_compile,
-        probe_mode=args.probe_mode,
-        compile_profile_name=args.compile_profile,
-        learned_init_mode=args.learned_init_mode,
-        learned_init_seed=args.learned_init_seed,
-        architecture_name=args.architecture,
+        **_build_options(args),
         decoder_cache_mode=getattr(
             args,
             "decoder_cache_mode",

@@ -10,6 +10,7 @@ from nengo.utils.least_squares_solvers import Cholesky
 from config import model_defaults
 
 
+BENCHMARK_MODES = ("full", "components", "current", "repeat-current")
 COMPILE_PROFILE_SETTINGS = {
     "full": {
         "ensemble_n_eval_points": None,

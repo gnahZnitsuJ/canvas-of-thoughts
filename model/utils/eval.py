@@ -1,26 +1,31 @@
-﻿# model evaluation utilities
+﻿"""Score next-token predictions and expose prefix snapshots for demonstrations."""
+
+from itertools import pairwise
 
 import numpy as np
 
 
-def iter_next_token_predictions(runtime, tokens, top_k=3):
-    """Yield stateful next-token predictions for one sequence.
+def iter_prediction_steps(runtime, tokens, top_k):
+    """Reset once per usable sequence and advance once per adjacent token pair.
 
-    This is the streaming path: reset once, present each token once, and score
-    the model's current prediction against the following token.
+    Yield the input, target and ranked predictions. With top_k=None the third
+    value is the current vector, so calibration can skip vocabulary ranking.
     """
     if len(tokens) < 2:
         return
 
     runtime.reset_context()
+    for token, target in pairwise(tokens):
+        yield token, target, runtime.advance_recall(token, top_k=top_k)
+
+
+def iter_next_token_predictions(runtime, tokens, top_k=3):
+    """Yield predictions with independent prefix snapshots for display."""
+    # Copying every prefix costs quadratic work over a long sequence. Only
+    # callers that display the history need to pay for these snapshots.
     prefix = []
-
-    for index in range(len(tokens) - 1):
-        token = tokens[index]
-        target = tokens[index + 1]
+    for token, target, predictions in iter_prediction_steps(runtime, tokens, top_k):
         prefix.append(token)
-        predictions = runtime.advance_recall(token, top_k=top_k)
-
         yield {
             "prefix": tuple(prefix),
             "target": target,
@@ -28,8 +33,8 @@ def iter_next_token_predictions(runtime, tokens, top_k=3):
         }
 
 
-# Keep the old replay-based evaluator around for comparison and regression checks.
 def evaluate_model_prefix_replay(runtime, test_sequences, max_examples=50, top_k=3):
+    """Replay each prefix from reset for legacy top-1 accuracy comparisons."""
     correct = 0
     total = 0
 
@@ -76,7 +81,7 @@ def evaluate_model_streaming_metrics(
     max_examples=50,
     top_k=3,
 ):
-    """Compute richer streaming metrics for calibration and comparisons."""
+    """Score up to max_examples nonempty rankings across all sequences."""
     topk_key = f"top{top_k}_accuracy"
     if max_examples <= 0:
         return {
@@ -90,16 +95,14 @@ def evaluate_model_streaming_metrics(
     correct_top1 = 0
     correct_topk = 0
     total = 0
-    target_similarities = []
-    top_scores = []
+    target_similarity_sum = 0.0
+    top_score_sum = 0.0
 
     for tokens in test_sequences:
-        for result in iter_next_token_predictions(runtime, tokens, top_k=top_k):
-            predictions = result["predictions"]
+        for _, target, predictions in iter_prediction_steps(runtime, tokens, top_k):
             if not predictions:
                 continue
 
-            target = result["target"]
             predicted_words = [word for word, _ in predictions]
 
             if predicted_words[0] == target:
@@ -108,7 +111,7 @@ def evaluate_model_streaming_metrics(
             if target in predicted_words:
                 correct_topk += 1
 
-            top_scores.append(predictions[0][1])
+            top_score_sum += predictions[0][1]
 
             pred_vec = runtime.current_prediction_vector()
             target_vec = runtime._vector_for(target)
@@ -116,7 +119,7 @@ def evaluate_model_streaming_metrics(
                 np.linalg.norm(pred_vec) * np.linalg.norm(target_vec),
                 1e-12,
             )
-            target_similarities.append(float((pred_vec @ target_vec) / denominator))
+            target_similarity_sum += float((pred_vec @ target_vec) / denominator)
 
             total += 1
             if total >= max_examples:
@@ -129,16 +132,11 @@ def evaluate_model_streaming_metrics(
         "total": total,
         "top1_accuracy": correct_top1 / total if total else 0.0,
         topk_key: correct_topk / total if total else 0.0,
-        "mean_target_similarity": (
-            sum(target_similarities) / len(target_similarities)
-            if target_similarities
-            else 0.0
-        ),
-        "mean_top_score": sum(top_scores) / len(top_scores) if top_scores else 0.0,
+        "mean_target_similarity": target_similarity_sum / total if total else 0.0,
+        "mean_top_score": top_score_sum / total if total else 0.0,
     }
 
 
-# Default evaluation now uses the corrected stateful context path.
 def evaluate_model_streaming(runtime, test_sequences, max_examples=50, top_k=3):
     """Evaluate the streaming path and return the collected metrics."""
     metrics = evaluate_model_streaming_metrics(

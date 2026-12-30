@@ -5,14 +5,27 @@ import io
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
 MODEL_DIR = Path(__file__).resolve().parents[1] / "model"
+if str(MODEL_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(MODEL_DIR.parent))
 if str(MODEL_DIR) not in sys.path:
     sys.path.insert(0, str(MODEL_DIR))
 
 from app.args import parse_args, resolve_workflow  # noqa: E402
+from launcher.cli import run_model_cli  # noqa: E402
+from utils import benchmark_compile  # noqa: E402
+
+
+BENCHMARKS = (
+    "compile-current",
+    "compile-components",
+    "compile-full",
+    "compile-repeat-current",
+)
 
 
 class CliWorkflowContractTests(unittest.TestCase):
@@ -25,6 +38,50 @@ class CliWorkflowContractTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 self.parse(*arguments)
         self.assertEqual(raised.exception.code, 2)
+
+    def test_benchmarks_reject_conflicting_workflows(self):
+        for mode in BENCHMARKS:
+            for flag in ("--build-only", "--inspect-checkpoint", "--inspect-decoder-cache"):
+                with self.subTest(mode=mode, flag=flag):
+                    self.assert_parse_exits_two("--benchmark", mode, flag)
+
+    def test_benchmark_dry_run_reports_plan_without_device_cache_or_build(self):
+        for mode in BENCHMARKS:
+            with self.subTest(mode=mode), contextlib.ExitStack() as stack:
+                for name in (
+                    "select_opencl_device", "create_decoder_cache", "compile_case", "component_case"
+                ):
+                    stack.enter_context(
+                        patch.object(benchmark_compile, name, side_effect=AssertionError(name))
+                    )
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    status = run_model_cli([
+                        "--benchmark", mode, "--dry-run", "--decoder-cache-mode", "refresh"
+                    ])
+                self.assertEqual(status, 0)
+                self.assertIn(mode, output.getvalue())
+
+    def test_benchmark_telemetry_opt_out_still_compiles(self):
+        selection = {
+            "device": SimpleNamespace(name="device"),
+            "platform": SimpleNamespace(name="platform"),
+            "platform_index": 0, "device_index": 0, "context": object(),
+        }
+        for flags, enabled in (([], True), (["--no-telemetry"], False)):
+            with (
+                self.subTest(flags=flags),
+                contextlib.redirect_stdout(io.StringIO()),
+                patch.object(benchmark_compile, "select_opencl_device", return_value=selection),
+                patch.object(benchmark_compile, "compile_case") as compile_case,
+                patch.object(benchmark_compile, "render_compile_benchmark_summary"),
+                patch.object(benchmark_compile, "print_compile_benchmark_summary"),
+                patch.object(benchmark_compile, "save_telemetry") as write_json,
+                patch.object(benchmark_compile, "save_text_artifact") as write_summary,
+            ):
+                self.assertEqual(run_model_cli(["--benchmark", "compile-current", *flags]), 0)
+                compile_case.assert_called_once()
+                self.assertEqual((write_json.called, write_summary.called), (enabled, enabled))
 
     def test_no_stage_flags_resolves_to_train_only(self):
         self.assertEqual(

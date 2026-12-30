@@ -5,7 +5,7 @@ from time import perf_counter
 import numpy as np
 
 from config.runtime_defaults import DEFAULT_STEP_TIME_SECONDS
-from utils.eval import evaluate_model_streaming_metrics, iter_next_token_predictions
+from utils.eval import evaluate_model_streaming_metrics, iter_prediction_steps
 
 # Reference-equivalence calibration compares scheduled-training updates against
 # the current single-pass stepwise learning behavior. The selector is phrased in
@@ -150,15 +150,16 @@ def _delta_comparison(reference_deltas, candidate_deltas):
     }
 
 
-def _collect_prediction_vectors(runtime, test_sequences, max_examples, top_k):
+def _collect_prediction_vectors(runtime, test_sequences, max_examples):
     """Capture streaming prediction vectors for optional reference matching."""
     vectors = []
     if max_examples <= 0:
         return vectors
 
     for tokens in test_sequences:
-        for _result in iter_next_token_predictions(runtime, tokens, top_k=top_k):
-            vectors.append(runtime.current_prediction_vector().copy())
+        for _, _, vector in iter_prediction_steps(runtime, tokens, top_k=None):
+            # The next simulator step may overwrite the live probe buffer.
+            vectors.append(vector.copy())
             if len(vectors) >= max_examples:
                 return vectors
 
@@ -195,10 +196,7 @@ def _reference_evaluation(runtime, test_sequences, calibration_eval_examples, to
         top_k=top_k,
     )
     prediction_vectors = _collect_prediction_vectors(
-        runtime,
-        test_sequences,
-        max_examples=calibration_eval_examples,
-        top_k=top_k,
+        runtime, test_sequences, max_examples=calibration_eval_examples
     )
     evaluation_wall_seconds = perf_counter() - evaluation_start
     after_evaluation = runtime.simulator_invocation_telemetry()

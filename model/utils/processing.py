@@ -9,6 +9,14 @@ from config import data_defaults
 _TOKEN_KEY_PREFIX = "WV_B32_"
 
 
+def is_token_key(key):
+    """Identify token entries in a vocabulary shared with architecture pointers."""
+    return key.startswith(_TOKEN_KEY_PREFIX) or key in {
+        data_defaults.PAD_TOKEN,
+        data_defaults.UNKNOWN_TOKEN,
+    }
+
+
 def token_to_spa_key(token):
     """Return a collision-free Python identifier for one already-delimited token."""
     if token in {data_defaults.PAD_TOKEN, data_defaults.UNKNOWN_TOKEN}:

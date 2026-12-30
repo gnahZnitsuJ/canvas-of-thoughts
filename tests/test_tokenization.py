@@ -2,6 +2,7 @@ import sys
 import unittest
 import unicodedata
 from pathlib import Path
+from types import SimpleNamespace
 
 import nengo_spa as spa
 import numpy as np
@@ -11,6 +12,8 @@ sys.path.insert(0, str(MODEL_DIR))
 
 from config import data_defaults  # noqa: E402
 from components.runtime import ModelRuntime  # noqa: E402
+from utils.eval import evaluate_model_streaming_metrics  # noqa: E402
+from utils.input import InputModule  # noqa: E402
 from utils.processing import spa_key_to_token, token_to_spa_key  # noqa: E402
 from utils.tokenization import available_tokenizers, build_tokenizer  # noqa: E402
 from utils.train_partition import data_partition  # noqa: E402
@@ -120,6 +123,56 @@ class TokenizationTests(unittest.TestCase):
         )
         self.assertIn(data_defaults.UNKNOWN_TOKEN, partition.vocab)
         self.assertIn(data_defaults.PAD_TOKEN, partition.vocab)
+
+    def _prediction_runtime(self, tokenizer, prompt, target, pos_weight=0):
+        # Distinct axes make the winning token and its feedback vector exact.
+        pos, answer, source, unknown = np.eye(4)
+        vocab = spa.Vocabulary(dimensions=4, strict=True)
+        vocab.add("POS", pos)
+        vocab.add(token_to_spa_key(target), answer)
+        vocab.add(token_to_spa_key(prompt), source)
+        vocab.add(data_defaults.UNKNOWN_TOKEN, unknown)
+        vocab.add(data_defaults.PAD_TOKEN, np.zeros(4))
+        result = SimpleNamespace(
+            model=None, p_pred="prediction", input_module=InputModule(4),
+            target_module=InputModule(4), capabilities={}, active_context_modules=[],
+        )
+        sim = SimpleNamespace(
+            data={"prediction": [answer + pos_weight * pos]},
+            run=lambda duration: None,
+        )
+        return ModelRuntime(result, sim, vocab, tokenizer=tokenizer)
+
+    def test_reserved_literals_keep_encoded_identity_for_scoring_and_feedback(self):
+        tokenizer = self._fitted("word-v1", ["start CV_PAD CV_UNK"])
+        for literal in ("CV_PAD", "CV_UNK"):
+            with self.subTest(literal=literal):
+                prompt, target = tokenizer.encode(f"start {literal}")
+                self.assertNotEqual(target, literal)
+                runtime = self._prediction_runtime(tokenizer, prompt, target)
+
+                predictions = runtime.current_predictions(top_k=1)
+                self.assertEqual(predictions, [(target, 1.0)])
+                self.assertEqual(runtime.format_predictions(predictions), f"{literal} (1.000)")
+                metrics = evaluate_model_streaming_metrics(runtime, [[prompt, target]], top_k=1)
+                self.assertEqual(metrics["top1_accuracy"], 1.0)
+                generated = runtime.generate("start", max_tokens=1, top_k=1)
+                self.assertEqual(generated, [prompt, target])
+                self.assertEqual(runtime.decode_tokens(generated), f"start {literal}")
+                np.testing.assert_array_equal(
+                    runtime.model_result.input_module.buffer, [0, 1, 0, 0]
+                )
+
+    def test_byte_predictions_exclude_pos_even_when_it_scores_highest(self):
+        tokenizer = self._fitted("byte-v1")
+        runtime = self._prediction_runtime(tokenizer, "BYTE_41", "BYTE_42", pos_weight=2)
+        self.assertEqual(runtime.current_predictions(top_k=1)[0][0], "BYTE_42")
+        tokens = [token for token, _ in runtime.current_predictions(top_k=10)]
+        self.assertIn("BYTE_41", tokens)
+        self.assertIn("BYTE_42", tokens)
+        self.assertNotIn("POS", tokens)
+        for token in tokens:
+            tokenizer.decode([token])
 
     def test_runtime_routes_unseen_tokens_without_growing_vocabulary(self):
         vocab = spa.Vocabulary(16, strict=False)
