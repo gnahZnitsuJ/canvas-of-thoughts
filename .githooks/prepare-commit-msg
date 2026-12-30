@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+# Run before the editor, including for commits made with --no-verify.
+if [ "$(git symbolic-ref -q HEAD)" = refs/heads/main ]; then
+    echo "Commit on a topic branch (git switch -c <branch>) and open a pull request for main." >&2
+    exit 1
+fi
+
+# A regular shell leaves the author's message alone.
+if [ -n "${CODEX_THREAD_ID:-}" ]; then
+    git interpret-trailers --in-place --if-exists addIfDifferent --if-missing add \
+        --trailer 'Co-authored-by: Codex <noreply@openai.com>' -- "$1"
+fi
