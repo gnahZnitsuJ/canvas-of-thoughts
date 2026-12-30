@@ -12,10 +12,7 @@ def run_demo_predictions(runtime, testing_set, max_examples, top_k):
     demo_count = 0
     for tokens in testing_set:
         for result in iter_next_token_predictions(runtime, tokens, top_k=top_k):
-            prediction_text = ", ".join(
-                f"{word} ({score:.3f})"
-                for word, score in result["predictions"]
-            )
+            prediction_text = runtime.format_predictions(result["predictions"])
             print(
                 f"{runtime.decode_tokens(result['prefix'])} -> {prediction_text} "
                 f"| target: {runtime.decode_tokens([result['target']])}"
@@ -24,19 +21,6 @@ def run_demo_predictions(runtime, testing_set, max_examples, top_k):
             demo_count += 1
             if demo_count >= max_examples:
                 return
-
-
-def _print_predictions(predictions):
-    """Render top-k predictions in the same compact console format everywhere."""
-    if len(predictions) == 0:
-        print("No prediction.")
-        return
-
-    prediction_text = ", ".join(
-        f"{word} ({score:.3f})"
-        for word, score in predictions
-    )
-    print(prediction_text)
 
 
 def _print_generated(runtime, tokens):
@@ -162,22 +146,17 @@ def _handle_interactive_text(runtime, text, top_k, generate, max_tokens):
         _print_generated(runtime, output)
         return
 
-    predictions = runtime.interactive_predict(
-        text,
-        top_k=top_k,
-        reset_context=False,
-    )
-    _print_predictions(predictions)
+    _handle_shell_text(runtime, text, top_k)
 
 
 def _handle_shell_text(runtime, text, top_k):
-    """Treat bare text in the developer shell as a convenience predict command."""
+    """Predict from the current context and display the ranked token labels."""
     predictions = runtime.interactive_predict(
         text,
         top_k=top_k,
         reset_context=False,
     )
-    _print_predictions(predictions)
+    print(runtime.format_predictions(predictions) if predictions else "No prediction.")
 
 
 def _handle_slash_command(

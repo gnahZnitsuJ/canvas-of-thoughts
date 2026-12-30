@@ -14,10 +14,12 @@ MODEL_DIR = Path(__file__).resolve().parents[1] / "model"
 if str(MODEL_DIR) not in sys.path:
     sys.path.insert(0, str(MODEL_DIR))
 
+from utils.calibration import _collect_prediction_vectors  # noqa: E402
 from utils.eval import (  # noqa: E402
     evaluate_model_prefix_replay,
     evaluate_model_streaming_metrics,
     iter_next_token_predictions,
+    iter_prediction_steps,
 )
 
 
@@ -78,14 +80,15 @@ class StreamingEvaluationContractTests(unittest.TestCase):
         runtime = RecordingRuntime(
             {
                 "alpha": [("beta", 0.9)],
-                "beta": [("gamma", 0.8)],
+                "beta": [],
+                "gamma": [("delta", 0.8)],
             }
         )
 
         observed = list(
             iter_next_token_predictions(
                 runtime,
-                ["alpha", "beta", "gamma"],
+                ["alpha", "beta", "gamma", "delta"],
                 top_k=4,
             )
         )
@@ -96,11 +99,48 @@ class StreamingEvaluationContractTests(unittest.TestCase):
                 ("reset",),
                 ("advance", "alpha", 4),
                 ("advance", "beta", 4),
+                ("advance", "gamma", 4),
             ],
         )
         self.assertEqual(
-            [(item["prefix"], item["target"]) for item in observed],
-            [(("alpha",), "beta"), (("alpha", "beta"), "gamma")],
+            [(item["prefix"], item["target"], item["predictions"]) for item in observed],
+            [
+                (("alpha",), "beta", [("beta", 0.9)]),
+                (("alpha", "beta"), "gamma", []),
+                (("alpha", "beta", "gamma"), "delta", [("delta", 0.8)]),
+            ],
+        )
+
+    def test_calibration_copies_raw_prediction_steps_with_one_global_limit(self):
+        class ReusingRuntime(RecordingRuntime):
+            def advance_recall(self, token, top_k=None):
+                self.buffer[:] = super().advance_recall(token, top_k)
+                return self.buffer
+
+        runtime = ReusingRuntime({"a": [1, 2], "b": [3, 4], "d": [5, 6]})
+        runtime.buffer = np.zeros(2)
+        steps = iter_prediction_steps(runtime, ["a", "b", "c"], top_k=None)
+        self.assertEqual(
+            [(token, target, vector.tolist()) for token, target, vector in steps],
+            [("a", "b", [1, 2]), ("b", "c", [3, 4])],
+        )
+
+        runtime.events.clear()
+        vectors = _collect_prediction_vectors(
+            runtime, [["a", "b", "c"], ["single"], ["d", "e", "f"], ["g", "h"]],
+            max_examples=3,
+        )
+        runtime.buffer.fill(-1)
+        np.testing.assert_array_equal(vectors, [[1, 2], [3, 4], [5, 6]])
+        self.assertEqual(
+            runtime.events,
+            [
+                ("reset",),
+                ("advance", "a", None),
+                ("advance", "b", None),
+                ("reset",),
+                ("advance", "d", None),
+            ],
         )
 
     def test_metrics_skip_empty_predictions_and_apply_one_global_limit(self):

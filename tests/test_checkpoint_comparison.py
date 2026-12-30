@@ -1,15 +1,60 @@
+import io
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 
 MODEL_DIR = Path(__file__).resolve().parents[1] / "model"
 sys.path.insert(0, str(MODEL_DIR))
 
 from components.runtime import (  # noqa: E402
+    ModelRuntime,
     compare_architecture_signatures,
+    read_checkpoint_document,
     format_architecture_comparison,
 )
+
+
+class CheckpointSaveTests(unittest.TestCase):
+    def test_failed_save_preserves_previous_checkpoint_and_allows_retry(self):
+        def partial_write(document, stream, *args, **kwargs):
+            stream.write(b"partial checkpoint")
+            raise OSError("write failed")
+
+        # Only the persistence boundary matters here. Use distinct metadata
+        # to distinguish the old and new documents without a compiled model.
+        runtime = ModelRuntime.__new__(ModelRuntime)
+        runtime.model_result = SimpleNamespace(learning_connections=[])
+        runtime._architecture_signature = lambda: {"vocab_dim": 4}
+
+        for operation, failure in (
+            ("pickle.dump", partial_write),
+            ("os.replace", OSError("replace failed")),
+        ):
+            with (
+                self.subTest(operation=operation),
+                tempfile.TemporaryDirectory() as directory,
+                redirect_stdout(io.StringIO()),
+            ):
+                path = Path(directory) / "checkpoint.pkl"
+                with patch("components.runtime.resolve_checkpoint_path", return_value=str(path)):
+                    runtime.set_compile_fingerprint({"version": 1})
+                    runtime.save_checkpoint()
+                    original = path.read_bytes()
+
+                    runtime.set_compile_fingerprint({"version": 2})
+                    with patch(operation, side_effect=failure), self.assertRaises(OSError):
+                        runtime.save_checkpoint()
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(list(path.parent.iterdir()), [path])
+
+                    runtime.save_checkpoint()
+                    _, document = read_checkpoint_document()
+                    self.assertEqual(document["metadata"]["compile_fingerprint"], {"version": 2})
 
 
 class CheckpointComparisonTests(unittest.TestCase):

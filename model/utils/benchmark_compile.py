@@ -22,6 +22,7 @@ import components.net_classes as ncls
 from architecture.variants import DEFAULT_ARCHITECTURE_NAME, available_architectures
 from config import cache_defaults, data_defaults, model_defaults
 from utils.build_config import (
+    BENCHMARK_MODES,
     DEFAULT_COMPILE_PROFILE_NAME,
     DEFAULT_LEARNED_INIT_MODE,
     DEFAULT_LEARNED_INIT_SEED,
@@ -47,10 +48,10 @@ from utils.telemetry import (
 
 
 RESULTS_DIR = MODEL_DIR / "results"
-BENCHMARK_MODES = ("full", "components", "current", "repeat-current")
 
 
 def make_vocab(dimensions):
+    """Create a fixed benchmark vocabulary without reading corpus data."""
     vocab = spa.Vocabulary(dimensions, strict=False, pointer_gen=None)
     vocab.add("POS", np.ones(dimensions) / np.sqrt(dimensions))
     vocab.add(data_defaults.PAD_TOKEN, np.zeros(dimensions))
@@ -88,6 +89,7 @@ def compile_case(
     architecture_name=DEFAULT_ARCHITECTURE_NAME,
     decoder_cache_mode=cache_defaults.DEFAULT_DECODER_CACHE_MODE,
 ):
+    """Time a full architecture build and compile, then release the simulator."""
     vocab = make_vocab(dimensions)
     compile_profile = resolve_compile_profile(compile_profile_name)
 
@@ -178,6 +180,7 @@ def component_case(
     compile_profile_name=DEFAULT_COMPILE_PROFILE_NAME,
     decoder_cache_mode=cache_defaults.DEFAULT_DECODER_CACHE_MODE,
 ):
+    """Measure an isolated component with the same solver and cache policy."""
     vocab = make_vocab(dimensions)
     compile_profile = resolve_compile_profile(compile_profile_name)
     start = perf_counter()
@@ -226,6 +229,7 @@ def build_base_component(
     learned_init_mode=DEFAULT_LEARNED_INIT_MODE,
     learned_init_seed=DEFAULT_LEARNED_INIT_SEED,
 ):
+    """Provide the context and recall inputs needed to compile a lone predictor."""
     with spa.Network(seed=model_defaults.MODEL_SEED) as network:
         context = InputModule(vocab.dimensions)
         target = InputModule(vocab.dimensions)
@@ -251,7 +255,13 @@ def benchmark(
     include_first_run_warmup=False,
     architecture_name=DEFAULT_ARCHITECTURE_NAME,
     decoder_cache_mode=cache_defaults.DEFAULT_DECODER_CACHE_MODE,
+    telemetry_enabled=True,
 ):
+    """Compile the selected cases and print timings.
+
+    Disabling telemetry suppresses both results files. Decoder cache policy
+    applies independently, including a single refresh before repeated cases.
+    """
     if mode not in BENCHMARK_MODES:
         raise ValueError(f"Unknown benchmark mode: {mode}")
 
@@ -405,6 +415,10 @@ def benchmark(
         "component_costs": component_costs,
         "repeat_compile": repeat_compile,
     }
+    print_compile_benchmark_summary(payload)
+    if not telemetry_enabled:
+        return
+
     result_path = save_telemetry(RESULTS_DIR, payload)
     summary_text = render_compile_benchmark_summary(
         payload,
@@ -415,7 +429,6 @@ def benchmark(
         summary_text,
         prefix="summary",
     )
-    print_compile_benchmark_summary(payload)
     print(f"Saved compile benchmark telemetry to: {result_path}")
     print(f"Saved compile benchmark summary to: {summary_path}")
 

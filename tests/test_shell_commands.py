@@ -27,7 +27,13 @@ class FakeRuntime:
 
     def interactive_predict(self, text, *, top_k, reset_context):
         self.events.append(("predict", text, top_k, reset_context))
-        return [("NEXT", 0.75)]
+        return [("encoded_NEXT", 0.75)]
+
+    def format_predictions(self, predictions):
+        return ", ".join(
+            f"{token.removeprefix('encoded_')} ({score:.3f})"
+            for token, score in predictions
+        )
 
     def generate(self, text, *, max_tokens, top_k, reset_context, verbose):
         self.events.append(

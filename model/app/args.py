@@ -6,6 +6,7 @@ from architecture.variants import DEFAULT_ARCHITECTURE_NAME, available_architect
 from components.runtime import DEFAULT_TRAINING_MODE, VALID_TRAINING_MODES
 from config import cache_defaults, data_defaults
 from utils.build_config import (
+    BENCHMARK_MODES,
     DEFAULT_COMPILE_PROFILE_NAME,
     DEFAULT_LEARNED_INIT_MODE,
     DEFAULT_LEARNED_INIT_SEED,
@@ -16,12 +17,7 @@ from utils.build_config import (
 from utils.probes import DEFAULT_PROBE_MODE, VALID_PROBE_MODES
 from utils.tokenization import available_tokenizers
 
-BENCHMARK_MODE_MAP = {
-    "compile-current": "current",
-    "compile-components": "components",
-    "compile-full": "full",
-    "compile-repeat-current": "repeat-current",
-}
+BENCHMARK_MODE_MAP = {f"compile-{mode}": mode for mode in BENCHMARK_MODES}
 
 DEFAULT_CALIBRATION_CANDIDATES = None
 TRAINING_MODE_CHOICES = tuple(
@@ -56,7 +52,7 @@ def parse_args(argv=None, prog=None):
     parser.add_argument(
         "--benchmark",
         choices=sorted(BENCHMARK_MODE_MAP),
-        help="Run a compile benchmark and exit.",
+        help="Run a compile benchmark, or preview it with --dry-run.",
     )
     parser.add_argument(
         "--dry-run",
@@ -171,7 +167,7 @@ def parse_args(argv=None, prog=None):
     parser.add_argument(
         "--token-duration",
         type=float,
-        help="Token duration for scheduled training.",
+        help="Seconds per scheduled pair. Use a whole number of simulator steps.",
     )
     parser.add_argument(
         "--calibrate-token-duration",
@@ -323,6 +319,15 @@ def parse_args(argv=None, prog=None):
     )
     args = parser.parse_args(argv)
 
+    # Inspection and build-only modes promise to stop before compilation.
+    if args.benchmark and (
+        args.build_only or args.inspect_checkpoint or args.inspect_decoder_cache
+    ):
+        parser.error(
+            "--benchmark cannot be combined with --build-only, "
+            "--inspect-checkpoint or --inspect-decoder-cache."
+        )
+
     if args.shell and args.interactive:
         parser.error("--shell cannot be combined with --interactive.")
 
@@ -360,50 +365,22 @@ def parse_args(argv=None, prog=None):
 
 
 def resolve_workflow(args):
-    """Translate raw CLI flags into the concrete stages this run should execute."""
-    explicit_workflow = any(
-        [
-            args.full,
-            args.train,
-            args.eval,
-            args.demo,
-            args.interactive,
-            args.shell,
-        ]
-    )
+    """Resolve model stages, applying opt-outs after explicit stage selection."""
+    stages = {
+        "train": args.full or args.train,
+        "eval": args.full or args.eval,
+        "demo": args.full or args.demo,
+        "interactive": args.full or args.interactive,
+        "shell": args.shell,
+    }
+    # Suppressing an explicitly chosen stage must never trigger default training.
+    if not any(stages.values()):
+        stages["train"] = True
 
-    if explicit_workflow:
-        if args.full:
-            workflow = {
-                "train": True,
-                "eval": True,
-                "demo": True,
-                "interactive": True,
-                "shell": args.shell,
-            }
-        else:
-            workflow = {
-                "train": args.train,
-                "eval": args.eval,
-                "demo": args.demo,
-                "interactive": args.interactive,
-                "shell": args.shell,
-            }
-    else:
-        workflow = {
-            "train": True,
-            "eval": False,
-            "demo": False,
-            "interactive": False,
-            "shell": False,
-        }
-
-    if explicit_workflow:
-        if args.no_eval:
-            workflow["eval"] = False
-        if args.no_demo:
-            workflow["demo"] = False
-        if args.no_interactive:
-            workflow["interactive"] = False
-
-    return workflow
+    if args.no_eval:
+        stages["eval"] = False
+    if args.no_demo:
+        stages["demo"] = False
+    if args.no_interactive:
+        stages["interactive"] = False
+    return stages

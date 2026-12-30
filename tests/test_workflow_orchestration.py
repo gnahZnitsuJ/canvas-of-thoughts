@@ -6,11 +6,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
+
 
 MODEL_DIR = Path(__file__).resolve().parents[1] / "model"
 sys.path.insert(0, str(MODEL_DIR))
 
 from app import workflow  # noqa: E402
+from components.runtime import (  # noqa: E402
+    build_vocabulary_fingerprint,
+    compare_architecture_signatures,
+)
+from config import model_defaults  # noqa: E402
 
 
 class FakeTokenizer:
@@ -92,6 +99,25 @@ class FakeRuntime:
 
 
 class WorkflowOrchestrationTests(unittest.TestCase):
+    def test_vocabulary_is_reproducible_but_sensitive_to_seed_vectors(self):
+        self.addCleanup(np.random.set_state, np.random.get_state())
+
+        def build(seed, vector):
+            np.random.seed(seed)
+            vectors = {"word": vector}
+            model = SimpleNamespace(wv=SimpleNamespace(get_vector=vectors.__getitem__))
+            return workflow.build_model_vocab(model, ["word", "CV_UNK", "CV_PAD"], {})
+
+        first, second = np.eye(2, model_defaults.VOCAB_DIMENSIONS)
+        original = build(13, first)
+        rebuilt = build(77, first)
+        changed = build(13, second)
+        np.testing.assert_array_equal(original.vectors, rebuilt.vectors)
+        saved = {"vocabulary_fingerprint": build_vocabulary_fingerprint(original)}
+        self.assertEqual(saved["vocabulary_fingerprint"], build_vocabulary_fingerprint(rebuilt))
+        current = {"vocabulary_fingerprint": build_vocabulary_fingerprint(changed)}
+        self.assertFalse(compare_architecture_signatures(saved, current)["matches"])
+
     def test_telemetry_context_preserves_run_payload_contract(self):
         counters_before = {
             "present_calls": 1,

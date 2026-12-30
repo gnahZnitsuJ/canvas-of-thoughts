@@ -4,6 +4,8 @@ import hashlib
 import os
 import pickle
 from datetime import datetime
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from time import perf_counter
 
 import numpy as np
@@ -11,7 +13,7 @@ from tqdm import tqdm
 
 from config import data_defaults
 from config.runtime_defaults import DEFAULT_STEP_TIME_SECONDS
-from utils.processing import SPAVocabToWords, WordsToSPAVocab
+from utils.processing import is_token_key, spa_key_to_token, token_to_spa_key
 
 
 TRAINING_SEMANTICS_VERSION = "root_context_single_pass_v1"
@@ -219,15 +221,15 @@ class ModelRuntime:
         self.step_time = float(step_time)
         self.compile_fingerprint = None
 
-        # Cache normalized vocabulary vectors so prediction decoding stays cheap.
-        self.vocab_keys = list(model_vocab.keys())
-        self.vocab_key_set = set(self.vocab_keys)
-        self.vocab_vectors = model_vocab.vectors
-        self.vocab_norms = np.linalg.norm(self.vocab_vectors, axis=1)
-        self.normalized_vocab_vectors = self.vocab_vectors / np.maximum(
-            self.vocab_norms[:, None],
-            1e-12,
-        )
+        # Context binding needs POS in the checkpoint vocabulary. Only token
+        # rows can be scored, decoded and fed back into the next prediction.
+        keys = list(model_vocab.keys())
+        self.vocab_key_set = set(keys)
+        rows = [i for i, key in enumerate(keys) if is_token_key(key)]
+        self.prediction_tokens = [spa_key_to_token(keys[i]) for i in rows]
+        vectors = model_vocab.vectors[rows]
+        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+        self.normalized_vocab_vectors = vectors / np.maximum(norms, 1e-12)
 
         self.sim_run_count = 0
         self.sim_run_seconds = 0.0
@@ -241,7 +243,7 @@ class ModelRuntime:
         self.scheduled_training_enabled = False
 
     def _run_sim(self, duration):
-        """Advance the simulator while tracking invocation telemetry."""
+        """Advance the simulator and account for completed calls and elapsed time."""
         start = perf_counter()
         self.sim.run(duration)
         self.sim_run_seconds += perf_counter() - start
@@ -266,10 +268,6 @@ class ModelRuntime:
         zeros = np.zeros(self.model_vocab.dimensions)
         self.model_result.input_module.set(zeros)
         self.model_result.target_module.set(zeros)
-
-    def _current_sim_time(self):
-        """Read simulator time in a way that works across simulators."""
-        return float(getattr(self.sim, "time", 0.0))
 
     def configure_training(
         self,
@@ -306,6 +304,7 @@ class ModelRuntime:
         self.compile_fingerprint = compile_fingerprint
 
     def simulator_invocation_telemetry(self):
+        """Snapshot cumulative counters for computing per-stage deltas."""
         return {
             "present_calls": self.present_calls,
             "reset_context_calls": self.reset_context_calls,
@@ -333,7 +332,7 @@ class ModelRuntime:
         return np.array(self.sim.data[conn].weights, copy=True)
 
     def snapshot_learning_weights(self):
-        """Capture the current learned weights for calibration or experimentation."""
+        """Copy live weights in checkpoint order for persistence or calibration."""
         return [
             self._current_connection_weights(conn)
             for conn in self.model_result.learning_connections
@@ -356,19 +355,15 @@ class ModelRuntime:
 
     def _vector_for(self, token):
         """Resolve a token without allowing late random vocabulary growth."""
-        token_key = WordsToSPAVocab([token])[0]
+        token_key = token_to_spa_key(token)
         if token_key not in self.vocab_key_set:
             token_key = data_defaults.UNKNOWN_TOKEN
         return self.model_vocab[token_key].v
 
-    def _decode_key(self, token_key):
-        """Translate one SPA key into a displayable tokenizer token."""
-        if token_key.startswith("WV_"):
-            token = SPAVocabToWords([token_key])[0]
-            if self.tokenizer is not None:
-                return self.tokenizer.display_token(token)
-            return token
-        return token_key
+    def format_predictions(self, predictions):
+        """Render scores without changing the tokens used for feedback and scoring."""
+        display = self.tokenizer.display_token if self.tokenizer is not None else str
+        return ", ".join(f"{display(token)} ({score:.3f})" for token, score in predictions)
 
     def decode_tokens(self, tokens):
         """Render a generated sequence according to the active tokenizer."""
@@ -376,8 +371,8 @@ class ModelRuntime:
             return " ".join(tokens)
         return self.tokenizer.decode(tokens)
 
-    # choose the closest words in vocabulary space to the current model output
     def _top_predictions(self, vector, top_k=3):
+        """Rank encoded tokens by cosine similarity, retaining literal escapes."""
         vector_norm = np.linalg.norm(vector)
         if vector_norm == 0:
             return []
@@ -392,7 +387,7 @@ class ModelRuntime:
         top_ids = top_ids[np.argsort(similarities[top_ids])[::-1]]
 
         return [
-            (self._decode_key(self.vocab_keys[idx]), float(similarities[idx]))
+            (self.prediction_tokens[idx], float(similarities[idx]))
             for idx in top_ids
         ]
 
@@ -404,11 +399,11 @@ class ModelRuntime:
         return prediction_samples[-1]
 
     def current_predictions(self, top_k=3):
-        """Decode the current prediction state into nearest vocabulary items."""
+        """Return encoded tokens and scores suitable for comparison or feedback."""
         return self._top_predictions(self.current_prediction_vector(), top_k=top_k)
 
-    # present input and optional target vectors, then run the simulator forward
     def present(self, token, target=None, learn=False):
+        """Advance one buffered interval with learning gated by the target module."""
         self.present_calls += 1
         vec = self._vector_for(token)
         self.model_result.input_module.set(vec)
@@ -420,14 +415,14 @@ class ModelRuntime:
         self._run_sim(self.step_time)
 
     def advance_recall(self, token, top_k=None):
-        """Feed one token through the stateful recall path and optionally decode it."""
+        """Return the raw prediction vector or the top_k ranked encoded tokens."""
         self.present(token, learn=False)
         if top_k is None:
             return self.current_prediction_vector()
         return self.current_predictions(top_k=top_k)
 
-    # single next-word training step
     def train_pair(self, token, target):
+        """Learn one pair in the current context and return to recall mode."""
         self.present(token, target=target, learn=True)
         self.model_result.target_module.is_recall = True
 
@@ -441,13 +436,18 @@ class ModelRuntime:
         self.model_result.target_module.is_recall = True
 
     def train_sequence_scheduled(self, tokens, token_duration=None):
-        """Train one sequence using one long scheduled simulator run."""
+        """Present each adjacent pair for a token window in one simulator run.
+
+        Input and target share a clock. A duration of k simulator steps must
+        expose exactly k samples of each pair, including the first and last.
+        """
         if len(tokens) < 2:
             return
 
         token_duration = self.step_time if token_duration is None else float(token_duration)
-        if token_duration <= 0:
-            raise ValueError("token_duration must be positive")
+        dt = float(self.sim.dt)
+        if not np.isfinite(token_duration) or token_duration < dt:
+            raise ValueError("token_duration must be finite and at least one simulator step")
 
         self.reset_context()
 
@@ -460,20 +460,18 @@ class ModelRuntime:
             for index in range(len(tokens) - 1)
         ]
 
-        start_time = self._current_sim_time()
-        self.model_result.input_module.set_schedule(
-            input_vectors,
-            start_time=start_time,
-            token_duration=token_duration,
-        )
-        self.model_result.target_module.set_schedule(
-            target_vectors,
-            start_time=start_time,
-            token_duration=token_duration,
-        )
-        self.model_result.target_module.is_recall = False
-
+        # Nengo first samples at sim.time + dt. Put window boundaries halfway
+        # between ticks so float32 and float64 callbacks land inside the same
+        # half-open windows even after earlier runs have advanced the clock.
+        start_time = float(self.sim.time) + dt / 2
         try:
+            self.model_result.input_module.set_schedule(
+                input_vectors, start_time=start_time, token_duration=token_duration
+            )
+            self.model_result.target_module.set_schedule(
+                target_vectors, start_time=start_time, token_duration=token_duration
+            )
+            self.model_result.target_module.is_recall = False
             self._run_sim(len(input_vectors) * token_duration)
         finally:
             self.clear_scheduled_inputs()
@@ -491,12 +489,12 @@ class ModelRuntime:
             if len(tokens) > 1:
                 self.train_sequence_scheduled(tokens, token_duration=duration)
 
-    # recall-mode prediction for a single token
     def predict_next(self, token, top_k=3):
+        """Advance the existing context by one token and rank its successors."""
         return self.advance_recall(token, top_k=top_k)
 
-    # recall-mode prediction for a sequence of tokens (resets context each time)
     def predict_next_sequence(self, tokens, top_k=3, reset_context=True):
+        """Consume the sequence in recall mode, optionally continuing prior state."""
         if reset_context:
             self.reset_context()
 
@@ -506,6 +504,7 @@ class ModelRuntime:
         return self.current_predictions(top_k=top_k)
 
     def interactive_predict(self, text, top_k=5, reset_context=True):
+        """Tokenize a prompt and leave context unchanged for empty input."""
         tokens = (
             self.tokenizer.encode(text)
             if self.tokenizer is not None
@@ -521,7 +520,6 @@ class ModelRuntime:
             reset_context=reset_context,
         )
 
-    # autoregressive generation
     def generate(
         self,
         prompt,
@@ -530,6 +528,11 @@ class ModelRuntime:
         reset_context=True,
         verbose=False,
     ):
+        """Return encoded prompt and generated tokens, advancing context in place.
+
+        Literal escapes must survive feedback. Decode the complete sequence
+        for display so a multibyte character can span several predictions.
+        """
         tokens = (
             self.tokenizer.encode(prompt)
             if self.tokenizer is not None
@@ -558,11 +561,7 @@ class ModelRuntime:
             generated.append(next_token)
 
             if verbose:
-                prediction_text = ", ".join(
-                    f"{word} ({score:.3f})"
-                    for word, score in top_predictions
-                )
-                print(f"next -> {prediction_text}")
+                print(f"next -> {self.format_predictions(top_predictions)}")
 
             # Feed prediction back into the same stateful context path.
             self.present(next_token, learn=False)
@@ -578,19 +577,17 @@ class ModelRuntime:
             "compile_fingerprint": self.compile_fingerprint,
         }
 
-    # reset context
     def reset_context(self):
+        """Pulse all reset handles for one presentation interval."""
         self.reset_context_calls += 1
         self._set_context_reset(True)
-        self._run_sim(self.step_time)
-        self._set_context_reset(False)
+        try:
+            self._run_sim(self.step_time)
+        finally:
+            self._set_context_reset(False)
 
-    # model checkpoint path
-    def _resolve_checkpoint_path(self, filename):
-        return resolve_checkpoint_path(filename)
-
-    # validating loaded model architecture
     def _architecture_signature(self):
+        """Use the same compatibility fields as build-only checkpoint inspection."""
         return build_architecture_signature(
             self.model_result,
             self.model_vocab,
@@ -601,28 +598,30 @@ class ModelRuntime:
             ),
         )
 
-    # saving model
     def save_checkpoint(self, path="checkpoint.pkl"):
+        """Atomically replace a checkpoint after writing all ordered weights."""
         checkpoint = {
             "metadata": {
                 "timestamp": datetime.now().isoformat(),
                 "architecture": self._architecture_signature(),
                 "compile_fingerprint": self.compile_fingerprint,
             },
-            "weights": [],
+            "weights": self.snapshot_learning_weights(),
         }
+        full_path = resolve_checkpoint_path(path)
 
-        for conn in self.model_result.learning_connections:
-            checkpoint["weights"].append(self._current_connection_weights(conn))
-
-        full_path = self._resolve_checkpoint_path(path)
-
-        with open(full_path, "wb") as checkpoint_file:
-            pickle.dump(checkpoint, checkpoint_file)
+        # A sibling stays on the same filesystem. Close it before replacement
+        # on Windows so a write or rename failure leaves the old file intact.
+        temporary = NamedTemporaryFile(dir=os.path.dirname(full_path), delete=False)
+        try:
+            with temporary:
+                pickle.dump(checkpoint, temporary)
+            os.replace(temporary.name, full_path)
+        finally:
+            Path(temporary.name).unlink(missing_ok=True)
 
         print(f"\nSaved checkpoint to: {full_path}")
 
-    # loading model
     def _restore_connection_weights(self, conn, weights):
         """Write learned weights back to the live simulator state."""
         current_weights = self._current_connection_weights(conn)
@@ -650,11 +649,7 @@ class ModelRuntime:
             pass
 
     def load_checkpoint(self, path="checkpoint.pkl"):
-        full_path = self._resolve_checkpoint_path(path)
-
-        if not os.path.isfile(full_path):
-            raise FileNotFoundError(f"Checkpoint not found: {path}")
-
+        """Check compatibility and restore weights in architecture checkpoint order."""
         full_path, checkpoint = read_checkpoint_document(path)
         metadata = checkpoint["metadata"]
         saved_weights = checkpoint["weights"]
@@ -676,20 +671,23 @@ class ModelRuntime:
                 f"found {actual}"
             )
 
-        for conn, weights in zip(self.model_result.learning_connections, saved_weights):
-            self._restore_connection_weights(conn, weights)
+        self.restore_learning_weights(saved_weights)
 
         print(f"\nLoaded checkpoint from: {full_path}")
         print(f"Checkpoint timestamp: {metadata['timestamp']}")
 
-    # decide whether to train new model or load existing model
     def train_or_load(
         self,
         sequences,
         checkpoint_path="checkpoint.pkl",
         force_retrain=False,
     ):
-        full_path = self._resolve_checkpoint_path(checkpoint_path)
+        """Reuse an existing checkpoint unless forced to train and replace it.
+
+        An incompatible checkpoint raises an error so a routine load cannot
+        silently overwrite learned weights.
+        """
+        full_path = resolve_checkpoint_path(checkpoint_path)
 
         if not force_retrain and os.path.isfile(full_path):
             print("\nCheckpoint found. Loading...")

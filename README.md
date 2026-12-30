@@ -146,6 +146,19 @@ python -m launcher run --inspect-decoder-cache
   reports the persistent Nengo decoder-cache path, dependency namespace, size,
   and file count without loading data or constructing a simulator.
 
+### Checkpoint compatibility and scheduled training
+
+The position vector (`POS`) now uses the model seed. Identical token vectors,
+tokenizer settings and architecture can be rebuilt across processes without
+depending on unrelated random draws. Checkpoints saved with an earlier random
+position vector can fail the vocabulary fingerprint check. Keep the old file
+and train to a new `--checkpoint-path` if the comparison reports a mismatch.
+
+With `--train-mode scheduled`, input and target advance together from the
+first simulator sample. Set `--token-duration` in seconds to a whole number
+of simulator steps, at least one. Recalibrate previously tuned durations
+before comparing scheduled training runs.
+
 ### Persistent decoder solves
 
 Scientific `random-function` builds now use the committed learned-initialization
@@ -203,11 +216,16 @@ python -m launcher run --benchmark compile-repeat-current --benchmark-repeats 2
   recompiles the current architecture repeatedly in one process so you can
   compare cold-versus-warm compile behavior and optional post-compile warmup cost.
 
-Benchmark runs now produce both:
-- raw timestamped telemetry JSON in `model/results/`
-- a timestamped markdown summary in `model/results/` that is easier to paste into notes
-- explicit OpenCL platform/device reporting in both console output and saved telemetry
-- active probe-mode reporting plus created/skipped probe labels in telemetry
+Add `--dry-run` to preview a benchmark without selecting a device, refreshing
+the decoder cache or compiling. Benchmark modes reject `--build-only`,
+`--inspect-checkpoint` and `--inspect-decoder-cache`. Use `--no-telemetry`
+to keep console timings and skip both results files. Cache policy remains
+independent of telemetry.
+
+By default, benchmarks write timestamped telemetry JSON and a Markdown
+summary to `model/results/`. The console and telemetry identify the OpenCL
+platform and device. Telemetry also records the probe mode and which probes
+were created or skipped.
 
 ## Named Development Workflows
 

@@ -1,4 +1,4 @@
-# handling model input
+"""Buffered and time-scheduled Nengo input nodes and position vectors."""
 
 import nengo
 import numpy as np
@@ -73,8 +73,8 @@ class InputModule:
         self.schedule_token_duration = None
 
 
-# creates a unitary vector for encoding position later
 def make_unitary(dim, rng=np.random):
+    """Draw a real position vector with unit magnitude at each FFT frequency."""
     v = rng.randn(dim)
     fft = np.fft.fft(v)
     fft /= np.abs(fft)
