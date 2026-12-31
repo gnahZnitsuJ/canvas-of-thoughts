@@ -435,7 +435,7 @@ Install the audit-only tools separately so the pinned model dependency set stays
 unchanged:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-audit.txt
+.\.venv\Scripts\python.exe -m pip install -r tools/requirements.txt
 ```
 
 Collect the full initial snapshot, including a test run under branch coverage:
