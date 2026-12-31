@@ -954,7 +954,7 @@ def collect_snapshot(root, config, run_coverage):
     diagnostics = []
     if _package_version("radon") is None:
         raise RuntimeError(
-            "Radon is required for collection. Install requirements-audit.txt first."
+            "Radon is required for collection. Install tools/requirements.txt first."
         )
     snapshot_time = _now()
     source_paths = discover_sources(root, config, diagnostics)
