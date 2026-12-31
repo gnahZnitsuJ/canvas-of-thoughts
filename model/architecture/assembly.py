@@ -42,6 +42,7 @@ class AssembledModelResult:
     probe_mode: str
     created_probe_labels: list[str]
     skipped_probe_labels: list[str]
+    model_vocab: Any
 
     def install_compatibility_facade(self):
         """Derive the historical ModelResult surface from roles/capabilities."""
@@ -201,6 +202,7 @@ def assemble_architecture(
 
     result = AssembledModelResult(
         model=model,
+        model_vocab=context.vocab,
         architecture_spec=spec,
         built_components=built_components,
         roles=roles,

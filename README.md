@@ -227,6 +227,79 @@ summary to `model/results/`. The console and telemetry identify the OpenCL
 platform and device. Telemetry also records the probe mode and which probes
 were created or skipped.
 
+## Timed signals and forecasts
+
+Run a small CPU example after installing the Python requirements. It uses
+the same assembly and simulation tools as the language workflow. It runs
+without Reuters, OpenCL, or a saved checkpoint.
+
+```bash
+python scripts/run_signal_example.py --horizon 3
+```
+
+The [example](scripts/run_signal_example.py) teaches a readout to forecast
+a two-dimensional periodic signal three observations ahead. It then withholds
+targets for another period of the same waveform. The two reported mean squared
+errors measure the entire predicted path and its final observation. A path can
+end in the right place and still take the wrong route.
+
+### Supply your own data
+
+With `model/` on the Python import path, prepare observations separately from
+the simulator. Split sequences **before** forming pairs to keep labels on
+their own side of the split. Each row is one observation.
+
+```python
+from components.runtime import ModelRuntime, SignalSpec
+from utils.forecast import forecast_pairs, score_path
+
+# result and sim come from your vector graph and its Nengo simulator.
+task = SignalSpec(representation="xy-v1", objective="forecast-3")
+runtime = ModelRuntime(result, sim, signal_spec=task, step_time=0.02)
+inputs, targets = zip(*forecast_pairs(train_rows, horizon=3))
+runtime.run_signals(inputs, targets=targets)
+
+observations, expected = zip(*forecast_pairs(test_rows, horizon=3))
+trace = runtime.run_signals(observations)
+scores = score_path(trace.window_ends, expected)
+```
+
+- `forecast_pairs` also works on tokens. A positive horizon counts rows.
+  A sequence no longer than the horizon yields no pairs. Check for enough
+  observations before unpacking.
+- `run_signals` accepts finite real matrices. Inputs and targets share a row
+  count and can have different widths. An explicit zero target requests
+  learning. Omitting targets requests recall. This method never feeds back
+  a decoded word. A graph may have its own recurrent connections.
+- Each row lasts `step_time` seconds, a positive whole number of simulator
+  ticks. Set it to `sim.dt` to supply a new vector every tick. By default
+  the runtime pulses the graph's reset handles first. Pass
+  `reset_context=False` to continue from the current state. Reset advances
+  the clock by one window. It only resets state managed by those handles.
+- Select a full-rate probe by name with `probe=`. The default `prediction`
+  probe has a 10 ms low-pass filter. `trace.times` and `trace.values` cover
+  only the new samples after reset. Times are absolute seconds.
+  `trace.window_ends` selects the last sample in each window.
+  `score_path` compares two equally shaped matrices offline.
+- Existing language runtimes can observe vectors with `run_signals(inputs)`.
+  Their training methods keep next-token supervision. Use a vector graph
+  and a `SignalSpec` for explicit signal targets.
+
+### Assemble a vector graph
+
+Use `components.net_comp.build_vector_model(spec, registry, dimensions=...)`
+with an `ArchitectureSpec` and a component registry. Keep the `input`, `target`,
+`primary_memory` and `prediction` roles. The built-in input and target
+sources accept independent `dimensions`. Connect `vector` ports directly
+or convert between signal types inside a component with explicit ports.
+
+The graph owns the learning rule. Gate its error with the target handle's
+`is_recall` flag as in the example. A simulator can still apply an update
+queued on the last training tick. Check for this when comparing weights
+across the training boundary. Use separate checkpoint paths and update the
+`SignalSpec` names when coordinates, objectives or feedback change. These
+names are compatibility metadata. They do not implement those behaviors.
+
 ## Named Development Workflows
 
 The transparent PowerShell wrapper keeps the baseline and development
@@ -281,10 +354,10 @@ python scripts/verify_test_sentinels.py
 ```
 
 The script copies only the required source and tests into a temporary directory,
-applies seven exact mutations, and requires the owning tests to fail. It never
-mutates the working tree. These sentinels cover architecture contracts and
-telemetry comparison logic; they do not replace Nengo build, simulator, OpenCL,
-checkpoint, or scientific-quality validation.
+applies a set of exact mutations, and requires the owning tests to fail. It never
+mutates the working tree. These sentinels cover selected contracts in signal
+handling, architecture, workflow and telemetry. They complement build, simulator,
+OpenCL, checkpoint and model-quality checks.
 
 ## Comparing Telemetry
 

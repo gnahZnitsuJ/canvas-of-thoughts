@@ -6,11 +6,23 @@ layers can be tested without constructing a simulator.
 """
 
 from dataclasses import dataclass, field
+from numbers import Integral
 from typing import Any, Literal, Mapping
 
 
 PortDirection = Literal["input", "output"]
-SignalType = Literal["semantic_pointer", "scalar", "control", "neurons"]
+SignalType = Literal["semantic_pointer", "vector", "scalar", "control", "neurons"]
+
+
+def validate_vector_dimensions(dimensions: int) -> int:
+    """Return a positive integer width suitable for a Nengo vector endpoint."""
+    if (
+        isinstance(dimensions, bool)
+        or not isinstance(dimensions, Integral)
+        or dimensions < 1
+    ):
+        raise ValueError("Vector dimensions must be a positive integer")
+    return int(dimensions)
 
 
 @dataclass(frozen=True)
@@ -29,12 +41,17 @@ class Port:
             raise ValueError(f"Unknown port direction: {self.direction}")
         if self.signal_type not in {
             "semantic_pointer",
+            "vector",
             "scalar",
             "control",
             "neurons",
         }:
             raise ValueError(f"Unknown signal type: {self.signal_type}")
-        if self.dimensions < 1:
+        if self.signal_type == "vector":
+            validate_vector_dimensions(self.dimensions)
+            if self.vocabulary_id is not None:
+                raise ValueError("Vector ports cannot declare a vocabulary_id")
+        elif self.dimensions < 1:
             raise ValueError("Port dimensions must be positive")
 
 
@@ -64,7 +81,7 @@ class ArchitectureBuildContext:
     compile_profile: Mapping[str, Any]
     learned_init_mode: str
     learned_init_seed: int | None = None
-    vocabulary_id: str = "model_vocab"
+    vocabulary_id: str | None = "model_vocab"
 
 
 @dataclass(frozen=True)

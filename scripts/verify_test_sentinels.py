@@ -33,6 +33,41 @@ class Sentinel:
 
 SENTINELS = (
     Sentinel(
+        "suppress-pes-error-during-recall",
+        "scripts/run_signal_example.py",
+        "return np.zeros_like(difference) if targets.is_recall else difference",
+        "return difference",
+        "test_signal_example.py",
+    ),
+    Sentinel(
+        "respect-forecast-horizon",
+        "model/utils/forecast.py",
+        "if len(pending) == horizon:",
+        "if len(pending) == 1:",
+        "test_forecast.py",
+    ),
+    Sentinel(
+        "exclude-earlier-signal-samples",
+        "model/components/runtime.py",
+        "offset = len(self.sim.data[selected])",
+        "offset = 0",
+        "test_signal_runtime.py",
+    ),
+    Sentinel(
+        "gate-learning-on-explicit-targets",
+        "model/components/runtime.py",
+        "teacher.is_recall = targets is None",
+        "teacher.is_recall = False",
+        "test_signal_runtime.py",
+    ),
+    Sentinel(
+        "preserve-signal-objective",
+        "model/components/runtime.py",
+        "**asdict(signal_spec),",
+        '**asdict(signal_spec), "objective": "constant",',
+        "test_vector_model.py",
+    ),
+    Sentinel(
         "reject-output-as-source",
         "model/architecture/validation.py",
         'if source_port.direction != "output":',

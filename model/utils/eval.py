@@ -1,8 +1,8 @@
 ﻿"""Score next-token predictions and expose prefix snapshots for demonstrations."""
 
-from itertools import pairwise
-
 import numpy as np
+
+from utils.forecast import forecast_pairs
 
 
 def iter_prediction_steps(runtime, tokens, top_k):
@@ -15,7 +15,7 @@ def iter_prediction_steps(runtime, tokens, top_k):
         return
 
     runtime.reset_context()
-    for token, target in pairwise(tokens):
+    for token, target in forecast_pairs(tokens):
         yield token, target, runtime.advance_recall(token, top_k=top_k)
 
 

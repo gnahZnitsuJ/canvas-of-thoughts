@@ -3,6 +3,7 @@
 import hashlib
 import os
 import pickle
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -13,10 +14,13 @@ from tqdm import tqdm
 
 from config import data_defaults
 from config.runtime_defaults import DEFAULT_STEP_TIME_SECONDS
+from utils.forecast import forecast_pairs
 from utils.processing import is_token_key, spa_key_to_token, token_to_spa_key
+from utils.signal_data import SignalSpec, SignalTrace, validate_matrix, window_steps
 
 
 TRAINING_SEMANTICS_VERSION = "root_context_single_pass_v1"
+SIGNAL_SEMANTICS_VERSION = "timed_vectors_v1"
 VALID_TRAINING_MODES = ("single_pass", "scheduled")
 DEFAULT_TRAINING_MODE = "single_pass"
 
@@ -80,25 +84,40 @@ def _learning_connection_signature(conn):
     }
 
 
+def _check_training_domain(model_result, model_vocab, signal_spec):
+    """Bind checkpoints and training to the coordinates used at assembly.
+
+    Legacy result objects predate model_vocab. Assembled models carry their
+    vocabulary so a caller cannot drop its fingerprint or supply another one.
+    """
+    if getattr(model_result, "model_vocab", model_vocab) is not model_vocab:
+        raise ValueError("Use the vocabulary supplied when assembling this model")
+    if signal_spec is not None and not isinstance(signal_spec, SignalSpec):
+        raise TypeError("signal_spec must be a SignalSpec")
+    if (model_vocab is None and signal_spec is None) or (
+        model_vocab is not None and signal_spec is not None
+    ):
+        raise ValueError("Supply either a language vocabulary or a vector SignalSpec")
+
+
 def build_architecture_signature(
     model_result,
     model_vocab,
     step_time,
     compile_fingerprint=None,
     tokenizer_metadata=None,
+    *,
+    signal_spec=None,
+    dt=None,
 ):
     """Build the checkpoint-compatibility signature without requiring a simulator."""
+    _check_training_domain(model_result, model_vocab, signal_spec)
     compile_fingerprint = compile_fingerprint or {}
     compile_profile = compile_fingerprint.get("compile_profile", {})
 
-    return {
+    signature = {
         "architecture_topology": model_result.architecture_topology_signature,
-        "vocab_dim": model_vocab.dimensions,
-        "strict_vocab": model_result.strict,
-        "vocabulary_fingerprint": build_vocabulary_fingerprint(model_vocab),
-        "tokenizer": tokenizer_metadata,
         "step_time": float(step_time),
-        "training_semantics_version": TRAINING_SEMANTICS_VERSION,
         "num_learning_connections": len(model_result.learning_connections),
         "learning_connection_signatures": [
             _learning_connection_signature(conn)
@@ -118,6 +137,27 @@ def build_architecture_signature(
             model_result.learned_init_seed,
         ),
     }
+    if model_vocab is not None:
+        signature.update(
+            vocab_dim=model_vocab.dimensions,
+            strict_vocab=model_result.strict,
+            vocabulary_fingerprint=build_vocabulary_fingerprint(model_vocab),
+            tokenizer=tokenizer_metadata,
+        )
+        signature["training_semantics_version"] = TRAINING_SEMANTICS_VERSION
+    else:
+        if dt is None:
+            raise ValueError("A signal checkpoint requires simulator dt")
+        signature["training_semantics_version"] = SIGNAL_SEMANTICS_VERSION
+        signature["signal"] = {
+            **asdict(signal_spec),
+            "dt": float(dt),
+            "steps_per_window": window_steps(step_time, dt),
+            "seed": model_result.model.seed,
+            "input_dim": model_result.input_module.dim,
+            "target_dim": model_result.target_module.dim,
+        }
+    return signature
 
 
 def _architecture_field_category(field):
@@ -129,7 +169,7 @@ def _architecture_field_category(field):
         return "learned-init"
     if field in {"tokenizer", "vocabulary_fingerprint"}:
         return "tokenization"
-    if field in {"step_time", "training_semantics_version"}:
+    if field in {"step_time", "training_semantics_version", "signal"}:
         return "training-semantic"
     return "structural"
 
@@ -209,10 +249,16 @@ class ModelRuntime:
         self,
         model_result,
         sim,
-        model_vocab,
+        model_vocab=None,
         tokenizer=None,
         step_time=DEFAULT_STEP_TIME_SECONDS,
+        *,
+        signal_spec: SignalSpec | None = None,
     ):
+        _check_training_domain(model_result, model_vocab, signal_spec)
+        if model_vocab is None and tokenizer is not None:
+            raise ValueError("A tokenizer requires a vocabulary")
+        self._signal_spec = signal_spec
         self.model_result = model_result
         self.model = model_result.model
         self.sim = sim
@@ -221,15 +267,16 @@ class ModelRuntime:
         self.step_time = float(step_time)
         self.compile_fingerprint = None
 
-        # Context binding needs POS in the checkpoint vocabulary. Only token
-        # rows can be scored, decoded and fed back into the next prediction.
-        keys = list(model_vocab.keys())
-        self.vocab_key_set = set(keys)
-        rows = [i for i, key in enumerate(keys) if is_token_key(key)]
-        self.prediction_tokens = [spa_key_to_token(keys[i]) for i in rows]
-        vectors = model_vocab.vectors[rows]
-        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-        self.normalized_vocab_vectors = vectors / np.maximum(norms, 1e-12)
+        if model_vocab is not None:
+            # Context binding needs POS in the checkpoint vocabulary. Only token
+            # rows can be scored, decoded and fed back into the next prediction.
+            keys = list(model_vocab.keys())
+            self.vocab_key_set = set(keys)
+            rows = [i for i, key in enumerate(keys) if is_token_key(key)]
+            self.prediction_tokens = [spa_key_to_token(keys[i]) for i in rows]
+            vectors = model_vocab.vectors[rows]
+            norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+            self.normalized_vocab_vectors = vectors / np.maximum(norms, 1e-12)
 
         self.sim_run_count = 0
         self.sim_run_seconds = 0.0
@@ -241,6 +288,11 @@ class ModelRuntime:
         self.token_duration = self.step_time
         self.token_duration_source = "default"
         self.scheduled_training_enabled = False
+
+    @property
+    def signal_spec(self):
+        """Keep the training domain fixed for the lifetime of these weights."""
+        return self._signal_spec
 
     def _run_sim(self, duration):
         """Advance the simulator and account for completed calls and elapsed time."""
@@ -265,9 +317,8 @@ class ModelRuntime:
 
     def _zero_io_buffers(self):
         """Clear buffered input/target values after scheduled training passes."""
-        zeros = np.zeros(self.model_vocab.dimensions)
-        self.model_result.input_module.set(zeros)
-        self.model_result.target_module.set(zeros)
+        for module in (self.model_result.input_module, self.model_result.target_module):
+            module.set(np.zeros(module.dim))
 
     def configure_training(
         self,
@@ -276,6 +327,7 @@ class ModelRuntime:
         token_duration_source="default",
     ):
         """Set how corpus training should drive the simulator."""
+        self._require_token_training()
         if training_mode not in VALID_TRAINING_MODES:
             raise ValueError(f"Unknown training mode: {training_mode}")
 
@@ -291,6 +343,14 @@ class ModelRuntime:
 
     def training_configuration(self):
         """Return the active training configuration for telemetry/reporting."""
+        if self.signal_spec is not None:
+            return {
+                "training_mode": "signals",
+                "training_semantics_version": SIGNAL_SEMANTICS_VERSION,
+                "signal": asdict(self.signal_spec),
+                "step_time": self.step_time,
+                "dt": float(self.sim.dt),
+            }
         return {
             "training_mode": self.training_mode,
             "training_semantics_version": TRAINING_SEMANTICS_VERSION,
@@ -355,6 +415,8 @@ class ModelRuntime:
 
     def _vector_for(self, token):
         """Resolve a token without allowing late random vocabulary growth."""
+        if self.model_vocab is None:
+            raise ValueError("Token presentation requires a vocabulary")
         token_key = token_to_spa_key(token)
         if token_key not in self.vocab_key_set:
             token_key = data_defaults.UNKNOWN_TOKEN
@@ -373,6 +435,8 @@ class ModelRuntime:
 
     def _top_predictions(self, vector, top_k=3):
         """Rank encoded tokens by cosine similarity, retaining literal escapes."""
+        if self.model_vocab is None:
+            raise ValueError("Token ranking requires a vocabulary")
         vector_norm = np.linalg.norm(vector)
         if vector_norm == 0:
             return []
@@ -395,7 +459,9 @@ class ModelRuntime:
         """Read the latest decoded prediction state without advancing the sim."""
         prediction_samples = self.sim.data[self.model_result.p_pred]
         if len(prediction_samples) == 0:
-            return np.zeros(self.model_vocab.dimensions)
+            probe = self.model_result.p_pred
+            width = getattr(probe, "size_in", None) or self.model_result.target_module.dim
+            return np.zeros(width)
         return prediction_samples[-1]
 
     def current_predictions(self, top_k=3):
@@ -404,8 +470,10 @@ class ModelRuntime:
 
     def present(self, token, target=None, learn=False):
         """Advance one buffered interval with learning gated by the target module."""
-        self.present_calls += 1
+        if learn:
+            self._require_token_training()
         vec = self._vector_for(token)
+        self.present_calls += 1
         self.model_result.input_module.set(vec)
         if target is None:
             self.model_result.target_module.set(np.zeros(self.model_vocab.dimensions))
@@ -423,67 +491,119 @@ class ModelRuntime:
 
     def train_pair(self, token, target):
         """Learn one pair in the current context and return to recall mode."""
-        self.present(token, target=target, learn=True)
-        self.model_result.target_module.is_recall = True
+        try:
+            self.present(token, target=target, learn=True)
+        finally:
+            self.model_result.target_module.is_recall = True
 
     def train_sequence(self, tokens):
         """Train one sequence using single-pass next-token supervision."""
+        self._require_token_training()
         self.reset_context()
+        try:
+            for token, target in forecast_pairs(tokens):
+                self.present(token, target=target, learn=True)
+        finally:
+            self.model_result.target_module.is_recall = True
 
-        for index in range(len(tokens) - 1):
-            self.present(tokens[index], target=tokens[index + 1], learn=True)
-
-        self.model_result.target_module.is_recall = True
+    def _require_token_training(self):
+        if self.signal_spec is not None:
+            raise ValueError("Use run_signals with explicit targets for signal training")
 
     def train_sequence_scheduled(self, tokens, token_duration=None):
-        """Present each adjacent pair for a token window in one simulator run.
-
-        Input and target share a clock. A duration of k simulator steps must
-        expose exactly k samples of each pair, including the first and last.
-        """
+        """Present adjacent token pairs using the common fixed-window driver."""
+        self._require_token_training()
         if len(tokens) < 2:
             return
-
-        token_duration = self.step_time if token_duration is None else float(token_duration)
-        dt = float(self.sim.dt)
-        if not np.isfinite(token_duration) or token_duration < dt:
-            raise ValueError("token_duration must be finite and at least one simulator step")
-
+        duration = self.step_time if token_duration is None else float(token_duration)
+        steps = window_steps(duration, float(self.sim.dt))
+        vectors = [self._vector_for(token) for token in tokens]
+        inputs, targets = zip(*forecast_pairs(vectors))
         self.reset_context()
+        self._run_windows(inputs, targets, steps)
 
-        input_vectors = [
-            self._vector_for(tokens[index])
-            for index in range(len(tokens) - 1)
-        ]
-        target_vectors = [
-            self._vector_for(tokens[index + 1])
-            for index in range(len(tokens) - 1)
-        ]
+    def _run_windows(self, inputs, targets, steps):
+        """Drive aligned schedules in one simulator call, without decoding.
 
-        # Nengo first samples at sim.time + dt. Put window boundaries halfway
-        # between ticks so float32 and float64 callbacks land inside the same
-        # half-open windows even after earlier runs have advanced the clock.
+        Nengo first samples at sim.time + dt. Half-tick boundaries keep the
+        first and last samples inside their intended windows on both backends.
+        """
+        dt = float(self.sim.dt)
+        duration = steps * dt
         start_time = float(self.sim.time) + dt / 2
+        source = self.model_result.input_module
+        teacher = self.model_result.target_module
         try:
-            self.model_result.input_module.set_schedule(
-                input_vectors, start_time=start_time, token_duration=token_duration
-            )
-            self.model_result.target_module.set_schedule(
-                target_vectors, start_time=start_time, token_duration=token_duration
-            )
-            self.model_result.target_module.is_recall = False
-            self._run_sim(len(input_vectors) * token_duration)
+            source.set_schedule(inputs, start_time=start_time, token_duration=duration)
+            if targets is not None:
+                teacher.set_schedule(targets, start_time=start_time, token_duration=duration)
+            teacher.is_recall = targets is None
+            self._run_sim(len(inputs) * duration)
         finally:
             self.clear_scheduled_inputs()
 
+    def run_signals(
+        self, inputs, *, targets=None, reset_context=True, probe="prediction"
+    ) -> SignalTrace:
+        """Present one row per step_time and capture a named full-rate probe.
+
+        Inputs and optional targets are finite matrices with a shared number
+        of windows. Omitting targets requests recall. Explicit targets,
+        including zeros, require a vector model configured with a SignalSpec.
+        The graph owns learning dynamics, including pending updates. No
+        decoded output is fed back.
+        """
+        dt = float(self.sim.dt)
+        steps = window_steps(self.step_time, dt)
+        inputs = validate_matrix(inputs, name="inputs")
+        if inputs.shape[1] != self.model_result.input_module.dim:
+            raise ValueError("Input width must match the input module")
+        if targets is not None:
+            if self.signal_spec is None:
+                raise ValueError("Supervised signals require a SignalSpec")
+            targets = validate_matrix(targets, name="targets")
+            if targets.shape != (len(inputs), self.model_result.target_module.dim):
+                raise ValueError("Targets must match input length and target module width")
+
+        if not isinstance(probe, str):
+            raise ValueError("Select a probe by name")
+        selected = self.model_result.probes.get(probe)
+        if selected is None:
+            raise ValueError(f"Unknown probe: {probe!r}")
+        if selected.sample_every not in (None, dt):
+            raise ValueError("Signal traces require one probe sample per simulator tick")
+
+        # Clear a prior buffered token before any reset pulse. A reset
+        # affects model memory, not the clock or the simulator's probe history.
+        self.clear_scheduled_inputs()
+        if reset_context:
+            self.reset_context()
+        start_tick = int(self.sim.n_steps)
+        offset = len(self.sim.data[selected])
+        self._run_windows(inputs, targets, steps)
+        values = np.array(self.sim.data[selected][offset:], copy=True)
+        count = len(inputs) * steps
+        if len(values) != count:
+            raise RuntimeError(f"Expected {count} new probe samples, found {len(values)}")
+        return SignalTrace(
+            times=(start_tick + np.arange(1, count + 1)) * dt,
+            values=values,
+            dt=dt,
+            steps_per_window=steps,
+            probe=probe,
+            synapse=str(selected.synapse) if selected.synapse is not None else None,
+        )
+
     def train_corpus(self, sequences):
         """Train the corpus using single-pass stepwise presentations."""
+        self._require_token_training()
         for tokens in tqdm(sequences, desc="Training single-pass"):
             if len(tokens) > 1:
                 self.train_sequence(tokens)
 
     def train_corpus_scheduled(self, sequences, token_duration=None):
         """Train the corpus using one scheduled run per sequence."""
+        self._require_token_training()
         duration = self.token_duration if token_duration is None else token_duration
         for tokens in tqdm(sequences, desc="Training scheduled"):
             if len(tokens) > 1:
@@ -495,6 +615,8 @@ class ModelRuntime:
 
     def predict_next_sequence(self, tokens, top_k=3, reset_context=True):
         """Consume the sequence in recall mode, optionally continuing prior state."""
+        if self.model_vocab is None:
+            raise ValueError("Token prediction requires a vocabulary")
         if reset_context:
             self.reset_context()
 
@@ -533,6 +655,8 @@ class ModelRuntime:
         Literal escapes must survive feedback. Decode the complete sequence
         for display so a multibyte character can span several predictions.
         """
+        if self.model_vocab is None:
+            raise ValueError("Token generation requires a vocabulary")
         tokens = (
             self.tokenizer.encode(prompt)
             if self.tokenizer is not None
@@ -596,6 +720,8 @@ class ModelRuntime:
             tokenizer_metadata=(
                 self.tokenizer.metadata() if self.tokenizer is not None else None
             ),
+            signal_spec=self.signal_spec,
+            dt=self.sim.dt if self.signal_spec is not None else None,
         )
 
     def save_checkpoint(self, path="checkpoint.pkl"):
@@ -687,6 +813,7 @@ class ModelRuntime:
         An incompatible checkpoint raises an error so a routine load cannot
         silently overwrite learned weights.
         """
+        self._require_token_training()
         full_path = resolve_checkpoint_path(checkpoint_path)
 
         if not force_retrain and os.path.isfile(full_path):

@@ -5,7 +5,7 @@ import nengo
 import nengo_spa as spa
 
 import components.net_classes as ncls
-from architecture.contracts import BuiltComponent, Port
+from architecture.contracts import BuiltComponent, Port, validate_vector_dimensions
 from architecture.registry import ComponentRegistry
 from config import model_defaults
 from utils.build_config import make_learned_connection
@@ -33,13 +33,30 @@ def _semantic_port(ctx, endpoint, direction, *, required=True):
     )
 
 
+def _scheduled_source(ctx, spec, output_count):
+    """Share a schedule across outputs, with independent widths in vector builds."""
+    dimensions = ctx.dimensions
+    if ctx.vocab is None:
+        dimensions = validate_vector_dimensions(
+            spec.parameters.get("dimensions", dimensions)
+        )
+    module = InputModule(dim=dimensions)
+    ports = {}
+    for name in ("output", "refiner_output")[:output_count]:
+        node = module.node()
+        if ctx.vocab is None:
+            ports[name] = Port(node, "output", dimensions, "vector")
+        else:
+            ports[name] = _semantic_port(ctx, node, "output")
+    return module, ports
+
+
 def build_input_source(ctx, spec, built_components):
-    module = InputModule(dim=ctx.dimensions)
-    node = module.node()
+    module, ports = _scheduled_source(ctx, spec, 1)
     return BuiltComponent(
         name=spec.name,
-        network=node,
-        ports={"output": _semantic_port(ctx, node, "output")},
+        network=ports["output"].endpoint,
+        ports=ports,
         capabilities={"schedulable", "recall_controlled"},
         runtime_handles={
             "input": module,
@@ -51,20 +68,15 @@ def build_input_source(ctx, spec, built_components):
 
 
 def build_target_source(ctx, spec, built_components):
-    module = InputModule(dim=ctx.dimensions)
     output_count = int(spec.parameters.get("output_count", 1))
     if output_count not in {1, 2}:
         raise ValueError("target_source output_count must be 1 or 2")
-    nodes = [module.node() for _ in range(output_count)]
-    ports = {"output": _semantic_port(ctx, nodes[0], "output")}
-    if output_count == 2:
-        # The established graph used separate nodes for the predictor and
-        # refiner even though both read the same target buffer. Keeping the
-        # second endpoint makes baseline reproduction graph-identical.
-        ports["refiner_output"] = _semantic_port(ctx, nodes[1], "output")
+    # The predictor and refiner use distinct nodes reading the same buffer.
+    module, ports = _scheduled_source(ctx, spec, output_count)
+    nodes = tuple(port.endpoint for port in ports.values())
     return BuiltComponent(
         name=spec.name,
-        network=nodes[0] if len(nodes) == 1 else tuple(nodes),
+        network=nodes[0] if output_count == 1 else nodes,
         ports=ports,
         capabilities={"schedulable", "recall_controlled"},
         runtime_handles={
@@ -76,7 +88,13 @@ def build_target_source(ctx, spec, built_components):
     )
 
 
+def _require_vocabulary(ctx, spec):
+    if ctx.vocab is None:
+        raise ValueError(f"{spec.component_type} requires a vocabulary")
+
+
 def build_context_memory(ctx, spec, built_components):
+    _require_vocabulary(ctx, spec)
     alpha = float(spec.parameters.get("alpha", 0.99))
     module = ncls.ContextModule(
         ctx.vocab,
@@ -107,6 +125,7 @@ def _required_component_handle(built_components, name, handle):
 
 
 def build_context_predictor(ctx, spec, built_components):
+    _require_vocabulary(ctx, spec)
     recall_component = spec.parameters.get("recall_component", "targets")
     recall_source = _required_component_handle(
         built_components, recall_component, "recall_control"
@@ -153,6 +172,7 @@ def build_context_predictor(ctx, spec, built_components):
 
 
 def build_prediction_refiner(ctx, spec, built_components):
+    _require_vocabulary(ctx, spec)
     recall_component = spec.parameters.get("recall_component", "targets")
     recall_source = _required_component_handle(
         built_components, recall_component, "recall_control"
