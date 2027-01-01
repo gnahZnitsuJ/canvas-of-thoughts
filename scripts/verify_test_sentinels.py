@@ -33,6 +33,41 @@ class Sentinel:
 
 SENTINELS = (
     Sentinel(
+        "respect-view-release",
+        "model/fusion/alignment.py",
+        "np.searchsorted(available, cuts, side=\"right\")",
+        "np.searchsorted(available, cuts, side=\"left\")",
+        "test_fusion_views.py",
+    ),
+    Sentinel(
+        "reject-mixed-clocks",
+        "model/fusion/model.py",
+        "if any(views[n].cuts != clock for n in names):",
+        "if False:",
+        "test_fusion_controls.py",
+    ),
+    Sentinel(
+        "learn-gate-direction",
+        "model/fusion/gate.py",
+        "coefficients -= rate",
+        "coefficients += rate",
+        "test_fusion_model.py",
+    ),
+    Sentinel(
+        "retain-recurrent-corrections",
+        "model/fusion/feedback.py",
+        "if state is None or not self.persistent:",
+        "if True:",
+        "test_fusion_model.py",
+    ),
+    Sentinel(
+        "hold-between-updates",
+        "model/fusion/feedback.py",
+        "and updated[t].any():",
+        ":",
+        "test_fusion_model.py",
+    ),
+    Sentinel(
         "reset-lowpass-at-block-boundary",
         "model/streams/encoding.py",
         "previous = output[i - 1] if i % size else 0.0",
