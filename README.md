@@ -300,6 +300,99 @@ across the training boundary. Use separate checkpoint paths and update the
 `SignalSpec` names when coordinates, objectives or feedback change. These
 names are compatibility metadata. They do not implement those behaviors.
 
+### Prepare language and audio tasks
+
+Run the [CPU task runner](scripts/run_stream_tasks.py) on the built-in text,
+a small local Reuters sample, two UTF-8 files, or two mono PCM16 WAV files.
+No command downloads a corpus. The optional `--nengo` check also runs the
+two-channel CPU graph on bytes, filtered bytes or blocks.
+
+```bash
+python scripts/run_stream_tasks.py
+python scripts/run_stream_tasks.py --reuters --representation blocks --nengo
+python scripts/run_stream_tasks.py --train train.txt --test test.txt --representation teacher --context 8 --horizon 4 --stride 2 --save windows.npz
+python scripts/run_stream_tasks.py --train train.wav --test test.wav --representation wav --size 160
+```
+
+Every example has a visible context and a hidden continuation. A cut is the
+index of the first hidden row within its document. Context, horizon and stride
+default to 2, 3 and 1 rows. The runner requires at least two observed rows for
+recall. It discards incomplete windows. Text has no inherent playback speed.
+
+| `--representation` | Observations and targets |
+| --- | --- |
+| `bytes` | Map each normalized UTF-8 byte to a point on the unit circle. |
+| `filtered` | Retain 90% of the previous filtered vector. Predict raw byte vectors to avoid copying filter history into the target. |
+| `blocks` | Reset the filter every 16 bytes and keep the last vector of each complete block. Change the block length with `--size`. |
+| `words`, `characters` | Fit small Word2Vec embeddings on training text only. Unseen units map to zero. Optional `--size` averages disjoint groups. |
+| `learned` | Fit a linear projection of current bytes onto a direction predictive of future observations. Freeze it before evaluation. |
+| `teacher` | Observe bytes and predict later activity of a separate fixed recurrent network that experienced the continuation. |
+| `wav` | Read equal-rate mono PCM16 files in frames of `--size` samples, default 160. The sample rate determines the frame duration. |
+
+The runner fits small in-memory baselines. Use short files. The label reader
+uses a dense target matrix with one column per training label. For unpooled
+text it reports both current-label recovery and next-label prediction on
+causal activity. These readers see each document in order. The numerical
+forecasts start from fresh state per context. Scores in different coordinate
+systems or at different sampling rates are not directly comparable.
+
+`--save` creates a new compressed NumPy archive without overwriting a file.
+Load it with `np.load(path, allow_pickle=False)`. The `train_` and `test_`
+prefixes each have `inputs` shaped (examples, context, input width), `future`
+shaped (examples, horizon, target width), `document`, `cut` and, for unpooled
+text, `future_labels`. The archive stores prepared examples and settings.
+It does not contain a fitted encoder or model checkpoint. Treat exported
+labels and vectors as corpus data.
+
+### Use the same cut for different objectives
+
+With `model/` on the Python import path, supply your own train and test text
+or use `partition_documents(partition, encode)` with a fitted corpus partition.
+
+```python
+from streams.dynamics import Reservoir
+from streams.encoding import byte_vectors
+from streams.learning import Forecast
+from streams.tasks import text_documents, windows, training_rows
+from utils.forecast import score_path
+from utils.tokenization import build_tokenizer
+
+docs = list(text_documents(
+    {"a": "Mira passes the key."}, {"b": "Sam returns the key."},
+    tokenizer=build_tokenizer("byte-v1"), encode=byte_vectors,
+))
+examples = list(windows(docs, context=4, horizon=3))
+train = [w for w in examples if w.split == "train"]
+trial = next(w for w in examples if w.split == "test")
+memory = Reservoir(input_width=2, seed=0)
+reader = Forecast.fit(train, objective="path", observe=memory.observe)
+scores = score_path(reader.predict(trial.inputs), trial.future)
+x, y = training_rows(train, objective="path")  # 8 input and 6 target columns
+```
+
+- [Tasks](model/streams/tasks.py) keep observations, teacher rows and text
+  labels aligned. Choose `next`, `endpoint`, `path` or `recall`. Recall targets
+  an earlier observation. Use the last state of an observer to prevent the
+  reader from directly copying that row. Without an observer, `Forecast` sees
+  the entire flattened context. `training_rows` packs the ordered target into
+  one row per cut for `run_signals(x, targets=y)` on a matching vector graph.
+  Reset state between independent trials as needed.
+- [Learning](model/streams/learning.py) provides regularized linear readouts,
+  label decoding and a reduced-rank predictive encoder. Supply a separate
+  teacher with `teacher_document` or use `lookup_vectors` with your own
+  embedding table. Keep fitted preprocessing on the training side.
+- [Dynamics](model/streams/dynamics.py) fits one readout across silent steps
+  of a fixed recurrent reservoir. Compare evolving states with the last cue
+  state repeated or the same trajectory shuffled. For a Nengo runtime use
+  `silent_rollout(runtime, inputs, steps)` to record a zero-drive interval
+  without targets or decoded feedback. Residual filters can still produce
+  activity. The optional Nengo check trains adjacent vectors separately.
+- [Alternative futures](model/streams/alternatives.py) counts and samples
+  whole paths for exact training cues. An unseen cue raises `KeyError`.
+  The [key story](model/streams/world.py) supplies text and known holder
+  states. The runner hides direction for the frequency example and retains
+  it for a separate held-out forecast. The labels come from the generator.
+
 ## Named Development Workflows
 
 The transparent PowerShell wrapper keeps the baseline and development

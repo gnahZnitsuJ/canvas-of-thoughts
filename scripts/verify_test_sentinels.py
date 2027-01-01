@@ -33,6 +33,55 @@ class Sentinel:
 
 SENTINELS = (
     Sentinel(
+        "reset-lowpass-at-block-boundary",
+        "model/streams/encoding.py",
+        "previous = output[i - 1] if i % size else 0.0",
+        "previous = output[i - 1] if i else 0.0",
+        "test_stream_encoding.py",
+    ),
+    Sentinel(
+        "keep-target-path-in-order",
+        "model/streams/tasks.py",
+        "return self.future\n",
+        "return self.future[::-1]\n",
+        "test_stream_tasks.py",
+    ),
+    Sentinel(
+        "keep-horizon-aligned",
+        "model/streams/learning.py",
+        "doc.targets[horizon:]",
+        "doc.targets[:-horizon]",
+        "test_stream_learning.py",
+    ),
+    Sentinel(
+        "prevent-silent-reset",
+        "model/streams/tasks.py",
+        "runtime.run_signals(silent, reset_context=False",
+        "runtime.run_signals(silent, reset_context=True",
+        "test_stream_tasks.py",
+    ),
+    Sentinel(
+        "count-repeated-paths",
+        "model/streams/alternatives.py",
+        "group[key][1] += 1",
+        "group[key][1] += 0",
+        "test_stream_capabilities.py",
+    ),
+    Sentinel(
+        "retain-label-split",
+        "model/streams/tasks.py",
+        "tokenizer.fit(train.values())",
+        "tokenizer.fit(list(train.values()) + list(test.values()))",
+        "test_stream_adapters.py",
+    ),
+    Sentinel(
+        "start-after-cue",
+        "model/streams/dynamics.py",
+        "state = self._advance(state, 0.0)",
+        "state = self._advance(state, 0.0) if index else state",
+        "test_stream_capabilities.py",
+    ),
+    Sentinel(
         "suppress-pes-error-during-recall",
         "scripts/run_signal_example.py",
         "return np.zeros_like(difference) if targets.is_recall else difference",

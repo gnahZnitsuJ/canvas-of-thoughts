@@ -1,9 +1,16 @@
 """Data shared by signal presentation and offline scoring."""
 
 from dataclasses import dataclass
-from numbers import Real
+from numbers import Integral, Real
 
 import numpy as np
+
+
+def positive_int(value, name):
+    """Reject booleans and fractional counts before changing any state."""
+    if not isinstance(value, Integral) or isinstance(value, bool) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return int(value)
 
 
 def validate_matrix(values, *, name):
