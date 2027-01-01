@@ -393,6 +393,121 @@ x, y = training_rows(train, objective="path")  # 8 input and 6 target columns
   states. The runner hides direction for the frequency example and retains
   it for a separate held-out forecast. The labels come from the generator.
 
+## Combining language representations
+
+The [fusion runner](scripts/run_fusion.py) compares four ways to predict one answer
+label from several views of a prompt. Each branch has its own state, width and
+update schedule. It runs without a corpus download, saved model or GPU.
+
+```bash
+python scripts/run_fusion.py --details
+python scripts/run_fusion.py --diagnostic --details
+python scripts/run_fusion.py --word-memory presence --rounds 1
+python scripts/run_fusion.py --data prompts.jsonl --guide word --prompt "Who holds the key?"
+```
+
+The default uses eight prompts for training and four with a different wording
+for evaluation. The two possible holders are Mira and Leo. Passing means
+giving the key to the other person. The diagnostic instead supplies holder and
+action as separate numbers and replays all four training combinations. Use
+the diagnostic to check interaction logic, never as a generalization score.
+
+For your own short prompts, supply one JSON object per UTF-8 line. Use unique
+IDs and separate train and test rows. The answer can be any nonempty string.
+The reader chooses one training label per prompt. No text generator is fitted.
+
+```jsonl
+{"id":"a","split":"train","prompt":"Mira kept the key.","answer":"Mira"}
+{"id":"b","split":"train","prompt":"Leo kept the key.","answer":"Leo"}
+{"id":"c","split":"test","prompt":"The key stayed with Mira.","answer":"Mira"}
+```
+
+### Branches and decisions
+
+[Text branches](model/fusion/text.py) use fixed, deterministic feature vectors
+and independent recurrent reservoirs for characters, words and three-token
+groups. Group inputs average word vectors. They have no assumed semantic
+meaning. Pass `--phrase-order` to shift word coordinates by position before
+pooling. This can retain distinctions such as *Mira gave Leo* versus *Leo
+gave Mira*. Replace a branch with `TextBranch(kind, encode, observe, ...)` to
+supply your own causal encoder and observer. Both receive ordered sequences,
+must start fresh per prompt and must never use a later row to change an
+earlier one. Use `--word-memory presence` to replace the word reservoir with
+a training-vocabulary indicator that discards order and retains seen tokens.
+
+[Alignment](model/fusion/alignment.py) uses offsets in NFC-normalized text.
+A character waits for boundary confirmation, words and complete groups wait
+for whitespace, and end of input releases the remaining complete spans.
+Only the latest released state is visible at a cut. For a partial prefix,
+pass the full text and explicit `cuts` to `text_views`. Passing a truncated
+string declares an earlier end of input. Custom views should use `align`
+with the same cuts. Manually constructed views without clock metadata rely
+on the caller to synchronize them.
+
+| Reader | Behavior |
+| --- | --- |
+| Parallel | Mix scores over a common answer vocabulary, with equal or specified nonnegative weights. |
+| Adaptive | Learn a softmax gate on the aligned states and availability flags. Its weights apply only to available branches. |
+| Guided | Start from the guide's provisional answer and fit a correction using interactions with the other branches. Recompute it from current observations at each update. |
+| Recurrent | Carry the revised guide across updates. Project it back to each branch, collect bounded proposals and update synchronously for `--rounds` rounds per event. |
+
+The guide defaults to the word branch. Until it appears, guided models
+average the available predictions. A lone guide supplies its answer without
+a correction. With no new observation the guide holds its state. Each call
+starts a fresh episode. Only readers and the adaptive gate are fitted.
+Feedback projections and reservoir dynamics stay fixed. The runner also
+reports single-branch and joint linear controls and a quadratic kernel
+reader on the word state alone. Use small datasets. The quadratic control
+requires a matrix with one row and column per training episode.
+
+With `model/` on the Python import path, [Fusion](model/fusion/model.py)
+accepts `Episode(key, split, views, answer)` training examples. Each
+`views` mapping comes from `text_views(prompt, branches)`.
+
+```python
+from fusion.model import Fusion
+from fusion.text import text_views
+
+reader = Fusion.fit(train, mode="recurrent", guide="word", rounds=3)
+views = text_views(prompt, branches)
+answer = reader.predict(views)
+trace = reader.trace(views)
+```
+
+`trace.scores` uses `reader.vocabulary` order. `trace.branch_scores` and
+`trace.weights` use `reader.names` order. Weights describe the provisional
+mixture only. Inspect `trace.correction` for the residual and `trace.state`
+for the shared memory in guided and recurrent modes.
+
+### Optional GPU feedback
+
+```bash
+python scripts/run_fusion.py --feedback-device gpu --details
+python scripts/benchmark_fusion.py --batches 1 4 32 --repeats 7
+```
+
+CPU is the default. The GPU option runs the guided and recurrent memory
+updates during fitting and inference on a float64 OpenCL GPU. Text processing,
+reservoirs, direct cross terms, fitting the readouts, scoring and the other
+two modes stay on CPU. It uses the existing PyOpenCL dependency. Run
+`python -m launcher doctor` to list devices. Set `CANVAS_OPENCL_PLATFORM_INDEX`
+and `CANVAS_OPENCL_DEVICE_INDEX` to select a GPU other than device 0 on
+platform 0. Incompatible devices and excessive widths raise errors.
+
+For repeated calls, import `OpenCLFeedback` from `fusion.opencl` and reuse one
+instance as `feedback_backend` in `Fusion.fit` with guided or recurrent mode.
+Use `reader.trace_many(views_list)` or `reader.predict_many(views_list)` for
+independent prompts of different lengths. Each prompt occupies one work-group.
+Its widest branch must fit in `backend.max_width`. Keep episodes short and
+batch sizes within device memory. Each call transfers inputs and returns
+state histories before the CPU computes scores.
+
+The benchmark checks CPU and GPU states, scores and decisions before timing.
+It reports device setup separately and alternates the order of warm predictions.
+It cycles through four precomputed test prompts. Times include transfers and
+CPU scoring, exclude text encoding and fitting, and depend on the device.
+Set `CANVAS_TEST_GPU=1` to include the hardware check in unittest discovery.
+
 ## Named Development Workflows
 
 The transparent PowerShell wrapper keeps the baseline and development
