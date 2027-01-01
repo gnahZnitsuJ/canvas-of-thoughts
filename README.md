@@ -227,6 +227,172 @@ summary to `model/results/`. The console and telemetry identify the OpenCL
 platform and device. Telemetry also records the probe mode and which probes
 were created or skipped.
 
+## Timed signals and forecasts
+
+Run a small CPU example after installing the Python requirements. It uses
+the same assembly and simulation tools as the language workflow. It runs
+without Reuters, OpenCL, or a saved checkpoint.
+
+```bash
+python scripts/run_signal_example.py --horizon 3
+```
+
+The [example](scripts/run_signal_example.py) teaches a readout to forecast
+a two-dimensional periodic signal three observations ahead. It then withholds
+targets for another period of the same waveform. The two reported mean squared
+errors measure the entire predicted path and its final observation. A path can
+end in the right place and still take the wrong route.
+
+### Supply your own data
+
+With `model/` on the Python import path, prepare observations separately from
+the simulator. Split sequences **before** forming pairs to keep labels on
+their own side of the split. Each row is one observation.
+
+```python
+from components.runtime import ModelRuntime, SignalSpec
+from utils.forecast import forecast_pairs, score_path
+
+# result and sim come from your vector graph and its Nengo simulator.
+task = SignalSpec(representation="xy-v1", objective="forecast-3")
+runtime = ModelRuntime(result, sim, signal_spec=task, step_time=0.02)
+inputs, targets = zip(*forecast_pairs(train_rows, horizon=3))
+runtime.run_signals(inputs, targets=targets)
+
+observations, expected = zip(*forecast_pairs(test_rows, horizon=3))
+trace = runtime.run_signals(observations)
+scores = score_path(trace.window_ends, expected)
+```
+
+- `forecast_pairs` also works on tokens. A positive horizon counts rows.
+  A sequence no longer than the horizon yields no pairs. Check for enough
+  observations before unpacking.
+- `run_signals` accepts finite real matrices. Inputs and targets share a row
+  count and can have different widths. An explicit zero target requests
+  learning. Omitting targets requests recall. This method never feeds back
+  a decoded word. A graph may have its own recurrent connections.
+- Each row lasts `step_time` seconds, a positive whole number of simulator
+  ticks. Set it to `sim.dt` to supply a new vector every tick. By default
+  the runtime pulses the graph's reset handles first. Pass
+  `reset_context=False` to continue from the current state. Reset advances
+  the clock by one window. It only resets state managed by those handles.
+- Select a full-rate probe by name with `probe=`. The default `prediction`
+  probe has a 10 ms low-pass filter. `trace.times` and `trace.values` cover
+  only the new samples after reset. Times are absolute seconds.
+  `trace.window_ends` selects the last sample in each window.
+  `score_path` compares two equally shaped matrices offline.
+- Existing language runtimes can observe vectors with `run_signals(inputs)`.
+  Their training methods keep next-token supervision. Use a vector graph
+  and a `SignalSpec` for explicit signal targets.
+
+### Assemble a vector graph
+
+Use `components.net_comp.build_vector_model(spec, registry, dimensions=...)`
+with an `ArchitectureSpec` and a component registry. Keep the `input`, `target`,
+`primary_memory` and `prediction` roles. The built-in input and target
+sources accept independent `dimensions`. Connect `vector` ports directly
+or convert between signal types inside a component with explicit ports.
+
+The graph owns the learning rule. Gate its error with the target handle's
+`is_recall` flag as in the example. A simulator can still apply an update
+queued on the last training tick. Check for this when comparing weights
+across the training boundary. Use separate checkpoint paths and update the
+`SignalSpec` names when coordinates, objectives or feedback change. These
+names are compatibility metadata. They do not implement those behaviors.
+
+### Prepare language and audio tasks
+
+Run the [CPU task runner](scripts/run_stream_tasks.py) on the built-in text,
+a small local Reuters sample, two UTF-8 files, or two mono PCM16 WAV files.
+No command downloads a corpus. The optional `--nengo` check also runs the
+two-channel CPU graph on bytes, filtered bytes or blocks.
+
+```bash
+python scripts/run_stream_tasks.py
+python scripts/run_stream_tasks.py --reuters --representation blocks --nengo
+python scripts/run_stream_tasks.py --train train.txt --test test.txt --representation teacher --context 8 --horizon 4 --stride 2 --save windows.npz
+python scripts/run_stream_tasks.py --train train.wav --test test.wav --representation wav --size 160
+```
+
+Every example has a visible context and a hidden continuation. A cut is the
+index of the first hidden row within its document. Context, horizon and stride
+default to 2, 3 and 1 rows. The runner requires at least two observed rows for
+recall. It discards incomplete windows. Text has no inherent playback speed.
+
+| `--representation` | Observations and targets |
+| --- | --- |
+| `bytes` | Map each normalized UTF-8 byte to a point on the unit circle. |
+| `filtered` | Retain 90% of the previous filtered vector. Predict raw byte vectors to avoid copying filter history into the target. |
+| `blocks` | Reset the filter every 16 bytes and keep the last vector of each complete block. Change the block length with `--size`. |
+| `words`, `characters` | Fit small Word2Vec embeddings on training text only. Unseen units map to zero. Optional `--size` averages disjoint groups. |
+| `learned` | Fit a linear projection of current bytes onto a direction predictive of future observations. Freeze it before evaluation. |
+| `teacher` | Observe bytes and predict later activity of a separate fixed recurrent network that experienced the continuation. |
+| `wav` | Read equal-rate mono PCM16 files in frames of `--size` samples, default 160. The sample rate determines the frame duration. |
+
+The runner fits small in-memory baselines. Use short files. The label reader
+uses a dense target matrix with one column per training label. For unpooled
+text it reports both current-label recovery and next-label prediction on
+causal activity. These readers see each document in order. The numerical
+forecasts start from fresh state per context. Scores in different coordinate
+systems or at different sampling rates are not directly comparable.
+
+`--save` creates a new compressed NumPy archive without overwriting a file.
+Load it with `np.load(path, allow_pickle=False)`. The `train_` and `test_`
+prefixes each have `inputs` shaped (examples, context, input width), `future`
+shaped (examples, horizon, target width), `document`, `cut` and, for unpooled
+text, `future_labels`. The archive stores prepared examples and settings.
+It does not contain a fitted encoder or model checkpoint. Treat exported
+labels and vectors as corpus data.
+
+### Use the same cut for different objectives
+
+With `model/` on the Python import path, supply your own train and test text
+or use `partition_documents(partition, encode)` with a fitted corpus partition.
+
+```python
+from streams.dynamics import Reservoir
+from streams.encoding import byte_vectors
+from streams.learning import Forecast
+from streams.tasks import text_documents, windows, training_rows
+from utils.forecast import score_path
+from utils.tokenization import build_tokenizer
+
+docs = list(text_documents(
+    {"a": "Mira passes the key."}, {"b": "Sam returns the key."},
+    tokenizer=build_tokenizer("byte-v1"), encode=byte_vectors,
+))
+examples = list(windows(docs, context=4, horizon=3))
+train = [w for w in examples if w.split == "train"]
+trial = next(w for w in examples if w.split == "test")
+memory = Reservoir(input_width=2, seed=0)
+reader = Forecast.fit(train, objective="path", observe=memory.observe)
+scores = score_path(reader.predict(trial.inputs), trial.future)
+x, y = training_rows(train, objective="path")  # 8 input and 6 target columns
+```
+
+- [Tasks](model/streams/tasks.py) keep observations, teacher rows and text
+  labels aligned. Choose `next`, `endpoint`, `path` or `recall`. Recall targets
+  an earlier observation. Use the last state of an observer to prevent the
+  reader from directly copying that row. Without an observer, `Forecast` sees
+  the entire flattened context. `training_rows` packs the ordered target into
+  one row per cut for `run_signals(x, targets=y)` on a matching vector graph.
+  Reset state between independent trials as needed.
+- [Learning](model/streams/learning.py) provides regularized linear readouts,
+  label decoding and a reduced-rank predictive encoder. Supply a separate
+  teacher with `teacher_document` or use `lookup_vectors` with your own
+  embedding table. Keep fitted preprocessing on the training side.
+- [Dynamics](model/streams/dynamics.py) fits one readout across silent steps
+  of a fixed recurrent reservoir. Compare evolving states with the last cue
+  state repeated or the same trajectory shuffled. For a Nengo runtime use
+  `silent_rollout(runtime, inputs, steps)` to record a zero-drive interval
+  without targets or decoded feedback. Residual filters can still produce
+  activity. The optional Nengo check trains adjacent vectors separately.
+- [Alternative futures](model/streams/alternatives.py) counts and samples
+  whole paths for exact training cues. An unseen cue raises `KeyError`.
+  The [key story](model/streams/world.py) supplies text and known holder
+  states. The runner hides direction for the frequency example and retains
+  it for a separate held-out forecast. The labels come from the generator.
+
 ## Named Development Workflows
 
 The transparent PowerShell wrapper keeps the baseline and development
@@ -281,10 +447,10 @@ python scripts/verify_test_sentinels.py
 ```
 
 The script copies only the required source and tests into a temporary directory,
-applies seven exact mutations, and requires the owning tests to fail. It never
-mutates the working tree. These sentinels cover architecture contracts and
-telemetry comparison logic; they do not replace Nengo build, simulator, OpenCL,
-checkpoint, or scientific-quality validation.
+applies a set of exact mutations, and requires the owning tests to fail. It never
+mutates the working tree. These sentinels cover selected contracts in signal
+handling, architecture, workflow and telemetry. They complement build, simulator,
+OpenCL, checkpoint and model-quality checks.
 
 ## Comparing Telemetry
 

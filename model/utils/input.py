@@ -8,8 +8,8 @@ class InputModule:
     """Feed either one buffered vector or a time-based vector schedule.
 
     Interactive prediction and generation keep using the simple buffer path.
-    Scheduled training swaps in a token schedule so one long simulator run can
-    present an entire training sequence without per-token `sim.run(...)` calls.
+    Scheduled token and vector presentations share a fixed time grid.
+    A single simulator run can consume all the rows on that grid.
     """
 
     def __init__(self, dim):
@@ -25,7 +25,7 @@ class InputModule:
         return nengo.Node(self._output, size_out=self.dim)
 
     def _output(self, t):
-        """Emit either the buffered vector or the current scheduled token."""
+        """Emit either the buffered vector or the current scheduled row."""
         if self.schedule_vectors is not None:
             elapsed = t - self.schedule_start_time
             if elapsed < 0:
@@ -48,7 +48,7 @@ class InputModule:
         self.buffer[:] = np.asarray(vector, dtype=float)
 
     def set_schedule(self, vectors, start_time, token_duration):
-        """Install a schedule of vectors presented in fixed-duration windows."""
+        """Install fixed windows. The legacy token_duration argument is in seconds."""
         if token_duration <= 0:
             raise ValueError("token_duration must be positive")
 

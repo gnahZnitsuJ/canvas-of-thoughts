@@ -80,6 +80,17 @@ def validate_architecture(
             errors.append(f"Connection source is not an output: {connection.source}")
         if target_port.direction != "input":
             errors.append(f"Connection target is not an input: {connection.target}")
+        # A transform can change width, but conversion between signal domains
+        # belongs inside a component with an explicit port for each domain.
+        if (
+            source_port.signal_type != target_port.signal_type
+            and "vector" in (source_port.signal_type, target_port.signal_type)
+        ):
+            errors.append(
+                f"Signal type mismatch: {connection.source} "
+                f"({source_port.signal_type}) -> {connection.target} "
+                f"({target_port.signal_type}). Use an explicit adapter."
+            )
         if (
             source_port.dimensions != target_port.dimensions
             and connection.transform is None
