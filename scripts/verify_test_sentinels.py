@@ -33,6 +33,13 @@ class Sentinel:
 
 SENTINELS = (
     Sentinel(
+        "propagate-credit-through-silent-steps",
+        "model/streams/online.py",
+        "trace = self._a @ self._trace",
+        "trace = np.zeros_like(self._trace)",
+        "test_stream_online.py",
+    ),
+    Sentinel(
         "respect-view-release",
         "model/fusion/alignment.py",
         "np.searchsorted(available, cuts, side=\"right\")",
